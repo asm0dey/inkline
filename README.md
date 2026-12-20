@@ -76,8 +76,7 @@ You can also manage the folder yourself; Inkline looks again each time you retur
 | Windows | `%APPDATA%\inkline\data\themes` |
 | macOS | `~/Library/Application Support/inkline/themes` |
 
-To make your own, copy [`assets/themes/calliope-paper.json`](assets/themes/calliope-paper.json) and change the
-name and the colours. Colours you leave out come from the normal light or dark ones.
+To make your own, see [Make a theme](https://github.com/asm0dey/inkline/blob/main/docs/themes.md).
 
 ## Shortcuts
 
