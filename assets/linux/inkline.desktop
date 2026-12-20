@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Inkline
+Comment=Write Markdown and see it formatted as you type
+Exec=inkline %F
+Icon=inkline
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/markdown;text/plain;
+StartupWMClass=inkline

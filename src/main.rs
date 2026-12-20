@@ -1,0 +1,736 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::{collections::BTreeSet, fs, io, path::{Path, PathBuf}, sync::mpsc::{Receiver, Sender, channel}, time::SystemTime};
+use eframe::egui::{self, Align, Button, Context, Id, Key, KeyboardShortcut, Layout, Modal, Modifiers, Panel, RichText, ScrollArea, Slider, TextEdit, Ui, ViewportCommand, vec2};
+use inkline::{
+    files::{self, Encoding},
+    format::{apply, format_plain, sentence_edits, table_edits, toggle_task},
+    markdown::{Span, line_at},
+    page::{Link, Page, Setup, column},
+    settings::{DiagramStyle, EXTRAS, FORMATTED, Look, Settings},
+    theme::{self, Palette, Theme, install_fonts},
+};
+
+const APP: &str = "Inkline";
+const SIZES: std::ops::RangeInclusive<f32> = 11.0..=32.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Markdown, AsciiDoc, Plain }
+
+impl Kind {
+    fn of(name: &str) -> Self {
+        match Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("md").to_lowercase().as_str() {
+            "adoc" | "asciidoc" | "asc" => Kind::AsciiDoc,
+            "txt" | "text" => Kind::Plain,
+            _ => Kind::Markdown,
+        }
+    }
+    fn label(self) -> &'static str { match self { Kind::Markdown => "Markdown", Kind::AsciiDoc => "AsciiDoc", Kind::Plain => "Plain text" } }
+}
+
+struct Doc { id: u64, path: Option<PathBuf>, name: String, kind: Kind, page: Page, saved: String, modified: Option<SystemTime>, encoding: Encoding }
+
+impl Doc {
+    fn new(id: u64, name: &str, path: Option<PathBuf>, text: String, encoding: Encoding) -> Self {
+        let modified = path.as_deref().and_then(files::modified);
+        Self { id, name: name.into(), kind: Kind::of(name), page: Page::new(text.clone(), Id::unique(("document", id))), saved: text, modified, encoding, path }
+    }
+    fn dirty(&self) -> bool { self.page.text != self.saved }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command { New, Open, OpenFolder, Save, SaveAs, Close, Rendering, Task, Tables, Sentences, Present, Find, FoldAll, UnfoldAll, Files, Larger, Smaller, Settings, Palette }
+
+const CTRL: Modifiers = Modifiers::COMMAND;
+const BOTH: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> { Some(KeyboardShortcut::new(modifiers, key)) }
+
+const COMMANDS: [(Command, &str, Option<KeyboardShortcut>); 19] = [
+    (Command::New, "New document", key(CTRL, Key::N)),
+    (Command::Open, "Open a file", key(CTRL, Key::O)),
+    (Command::OpenFolder, "Open a folder", key(BOTH, Key::O)),
+    (Command::Save, "Save", key(CTRL, Key::S)),
+    (Command::SaveAs, "Save as a new file", key(BOTH, Key::S)),
+    (Command::Close, "Close this document", key(CTRL, Key::W)),
+    (Command::Rendering, "Turn live rendering on or off", key(CTRL, Key::E)),
+    (Command::Task, "Tick or untick this task", key(CTRL, Key::Enter)),
+    (Command::Tables, "Tidy tables", None),
+    (Command::Sentences, "Put one sentence on each line", None),
+    (Command::Present, "Presentation mode", key(BOTH, Key::Enter)),
+    (Command::Find, "Find and replace", key(CTRL, Key::F)),
+    (Command::FoldAll, "Fold every callout", None),
+    (Command::UnfoldAll, "Unfold every callout", None),
+    (Command::Files, "Show or hide files", key(CTRL, Key::Backslash)),
+    (Command::Larger, "Larger text", key(CTRL, Key::Equals)),
+    (Command::Smaller, "Smaller text", key(CTRL, Key::Minus)),
+    (Command::Settings, "Settings", key(CTRL, Key::Comma)),
+    (Command::Palette, "Commands", key(BOTH, Key::P)),
+];
+
+/// What happens once a document has been saved, or its changes given up.
+#[derive(Clone, Copy, PartialEq)]
+enum Then { Stay, Close, Quit }
+
+/// A question that has to be answered before anything else.
+#[derive(Clone, Copy)]
+enum Ask { Unsaved(u64, Then), Changed(u64, Then) }
+
+
+enum Reply { Open(Vec<PathBuf>), Themes(Vec<PathBuf>), Folder(PathBuf), SaveAs(u64, PathBuf, Then) }
+
+struct Folder { path: PathBuf, files: Vec<PathBuf> }
+
+#[derive(Default)]
+struct Search { text: String, with: String, at: usize, focus: bool }
+
+struct App {
+    settings: Settings,
+    themes: Vec<Theme>,
+    /// The theme about to be removed, until the person confirms.
+    removing: Option<String>,
+    docs: Vec<Doc>,
+    active: usize,
+    made: u64,
+    untitled: usize,
+    folder: Option<Folder>,
+    files_open: bool,
+    presenting: bool,
+    ask: Option<Ask>,
+    /// Documents whose changes the person chose to lose while quitting.
+    given_up: BTreeSet<u64>,
+    quitting: bool,
+    palette: Option<(String, usize)>,
+    settings_open: bool,
+    search: Option<Search>,
+    toast: Option<(String, f64)>,
+    replies: (Sender<Reply>, Receiver<Reply>),
+    painted: Option<Palette>,
+    title: String,
+    focus: bool,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        install_fonts(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        // Ctrl and plus change the size of the text, which this program does itself.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        let mut app = Self {
+            settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, untitled: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
+            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true,
+        };
+        app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
+        for path in std::env::args_os().skip(1).map(PathBuf::from) {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if path.is_dir() { app.open_folder(path) } else { app.open(&cc.egui_ctx, &path) }
+        }
+        app
+    }
+
+    fn add(&mut self, name: &str, path: Option<PathBuf>, text: String, encoding: Encoding) {
+        self.made += 1;
+        self.docs.push(Doc::new(self.made, name, path, text, encoding));
+        self.go(self.docs.len() - 1);
+    }
+
+    fn go(&mut self, index: usize) { self.active = index; self.focus = true; if let Some(s) = &mut self.search { s.at = 0 } }
+    fn index(&self, id: u64) -> Option<usize> { self.docs.iter().position(|d| d.id == id) }
+    fn say(&mut self, ctx: &Context, words: impl Into<String>) { self.toast = Some((words.into(), ctx.input(|i| i.time) + 4.0)) }
+
+    // ---------- Files ----------
+
+    fn open(&mut self, ctx: &Context, path: &Path) {
+        let path = path.canonicalize().map_or_else(|_| path.to_path_buf(), plain);
+        if let Some(open) = self.docs.iter().position(|d| d.path.as_deref() == Some(&path)) { self.go(open); return }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        match fs::read(&path) {
+            Err(error) => self.say(ctx, format!("{name} can't be opened: {}", reason(&error))),
+            Ok(bytes) => match files::decode(&bytes) {
+                None => self.say(ctx, format!("{name} isn't a text file in UTF-8, so it can't be opened here.")),
+                Some((text, encoding)) => {
+                    // An untouched starting page makes way for the first real file.
+                    if matches!(&self.docs[..], [only] if only.path.is_none() && !only.dirty()) { self.docs.clear() }
+                    self.add(&name, Some(path), text, encoding);
+                }
+            },
+        }
+    }
+
+    fn open_folder(&mut self, path: PathBuf) {
+        self.folder = Some(Folder { files: files::list(&path).unwrap_or_default(), path });
+        self.files_open = true;
+    }
+
+    /// Takes in what other programs did: new files in the folder, new themes, and new versions of files without changes here.
+    fn refresh(&mut self) {
+        if let Some(folder) = themes_folder() { self.themes = theme::list(&folder) }
+        if let Some(folder) = &mut self.folder { folder.files = files::list(&folder.path).unwrap_or_default() }
+        for doc in &mut self.docs {
+            let Some(path) = &doc.path else { continue };
+            let now = files::modified(path);
+            if now.is_some() && now != doc.modified && !doc.dirty() { reload(doc); }
+        }
+    }
+
+    /// Runs a file window beside the program, so that it never freezes while the window is open.
+    fn dialog(&self, ctx: &Context, frame: &eframe::Frame, show: impl FnOnce(rfd::AsyncFileDialog) -> std::pin::Pin<Box<dyn Future<Output = Option<Reply>> + Send>>) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
+        if let Some(folder) = self.docs[self.active].path.as_ref().and_then(|p| p.parent()).or(self.folder.as_ref().map(|f| f.path.as_path())) { dialog = dialog.set_directory(folder) }
+        let (answer, sender, ctx) = (show(dialog), self.replies.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(reply) = pollster::block_on(answer) { let _ = sender.send(reply); }
+            ctx.request_repaint();
+        });
+    }
+
+    fn save(&mut self, ctx: &Context, frame: &eframe::Frame, id: u64, elsewhere: bool, then: Then) {
+        let Some(index) = self.index(id) else { return };
+        let doc = &self.docs[index];
+        match doc.path.clone().filter(|_| !elsewhere) {
+            Some(path) => {
+                let now = files::modified(&path);
+                if now.is_some() && now != doc.modified { self.ask = Some(Ask::Changed(id, then)) } else { self.write(ctx, frame, id, path, then) }
+            }
+            None => {
+                let name = doc.name.clone();
+                self.dialog(ctx, frame, |d| {
+                    let answer = d.set_file_name(name).add_filter("Text", &files::TEXT_TYPES).save_file();
+                    Box::pin(async move { answer.await.map(|f| Reply::SaveAs(id, f.path().into(), then)) })
+                });
+            }
+        }
+    }
+
+    fn write(&mut self, ctx: &Context, frame: &eframe::Frame, id: u64, path: PathBuf, then: Then) {
+        let Some(index) = self.index(id) else { return };
+        let doc = &mut self.docs[index];
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if let Err(error) = fs::write(&path, files::encode(&doc.page.text, doc.encoding)) {
+            self.say(ctx, format!("{name} couldn't be saved: {}", reason(&error)));
+            return;
+        }
+        doc.saved = doc.page.text.clone();
+        doc.modified = files::modified(&path);
+        doc.kind = Kind::of(&name);
+        doc.name = name.clone();
+        doc.path = Some(path);
+        self.refresh();
+        self.say(ctx, format!("Saved {name}"));
+        self.after(ctx, frame, id, then);
+    }
+
+    fn after(&mut self, ctx: &Context, frame: &eframe::Frame, id: u64, then: Then) {
+        match then {
+            Then::Stay => {}
+            Then::Close => {
+                let Some(index) = self.index(id) else { return };
+                self.docs.remove(index);
+                if self.docs.is_empty() { self.run(ctx, frame, Command::New) }
+                else { self.go(if index < self.active { self.active - 1 } else { self.active.min(self.docs.len() - 1) }) }
+            }
+            Then::Quit => match self.docs.iter().position(|d| d.dirty() && !self.given_up.contains(&d.id)) {
+                Some(index) => { self.go(index); self.ask = Some(Ask::Unsaved(self.docs[index].id, Then::Quit)) }
+                None => { self.quitting = true; ctx.send_viewport_cmd(ViewportCommand::Close) }
+            },
+        }
+    }
+
+    fn add_theme(&mut self, ctx: &Context, path: &Path) {
+        let added = themes_folder().ok_or_else(|| "This computer has no place to keep themes.".to_string()).and_then(|folder| theme::add(&folder, path));
+        match added {
+            Ok(name) => { self.refresh(); self.say(ctx, format!("Added {name}")); self.settings.look = Look::Own(name) }
+            Err(why) => self.say(ctx, why),
+        }
+    }
+
+    fn follow(&mut self, ctx: &Context, link: &Link) {
+        let lower = link.url.to_lowercase();
+        if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) { ctx.open_url(egui::OpenUrl::new_tab(&link.url)); return }
+        let scheme = lower.split_once(':').is_some_and(|(s, _)| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)));
+        if scheme { self.say(ctx, "That kind of link can't be opened from here."); return }
+        let target = if link.note { link.url.clone() } else { files::percent_decode(link.url.split(['?', '#']).next().unwrap_or_default()) };
+        if target.is_empty() { self.say(ctx, "Links to a place inside the same document aren't supported yet."); return }
+        let Some(here) = self.docs[self.active].path.clone() else { self.say(ctx, "Save this document first, so links to files beside it can be found."); return };
+        match files::find(&here, self.folder.as_ref().map(|f| f.path.as_path()), &target) {
+            Some(found) => self.open(ctx, &found),
+            None => self.say(ctx, format!("There is no file called {target} next to this one or in the open folder.")),
+        }
+    }
+
+    // ---------- Commands ----------
+
+    fn run(&mut self, ctx: &Context, frame: &eframe::Frame, command: Command) {
+        let doc = &mut self.docs[self.active];
+        match command {
+            Command::New => {
+                self.untitled += 1;
+                let name = if self.untitled == 1 { "Untitled.md".into() } else { format!("Untitled {}.md", self.untitled) };
+                self.add(&name, None, String::new(), Encoding::default());
+            }
+            Command::Open => self.dialog(ctx, frame, |d| {
+                let answer = d.add_filter("Markdown and text", &files::TEXT_TYPES).add_filter("All files", &["*"]).pick_files();
+                Box::pin(async move { answer.await.map(|f| Reply::Open(f.iter().map(|f| f.path().into()).collect())) })
+            }),
+            Command::OpenFolder => self.dialog(ctx, frame, |d| {
+                let answer = d.pick_folder();
+                Box::pin(async move { answer.await.map(|f| Reply::Folder(f.path().into())) })
+            }),
+            Command::Save => { let id = doc.id; self.save(ctx, frame, id, false, Then::Stay) }
+            Command::SaveAs => { let id = doc.id; self.save(ctx, frame, id, true, Then::Stay) }
+            Command::Close => {
+                let id = doc.id;
+                if doc.dirty() { self.ask = Some(Ask::Unsaved(id, Then::Close)) } else { self.after(ctx, frame, id, Then::Close) }
+            }
+            Command::Rendering => {
+                self.settings.enabled = !self.settings.enabled;
+                self.say(ctx, if self.settings.enabled { "Live rendering is on" } else { "Live rendering is off" });
+            }
+            Command::Task => {
+                let edit = (doc.kind == Kind::Markdown).then(|| { let elements = doc.page.elements(); toggle_task(&doc.page.text, &elements, doc.page.cursor) }).flatten();
+                match edit {
+                    Some((span, with)) => doc.page.text.replace_range(span, &with),
+                    None => self.say(ctx, "Put the cursor on a task first, such as “- [ ] Buy milk”."),
+                }
+            }
+            Command::Tables | Command::Sentences => {
+                let text = doc.page.text.clone();
+                let next = match (command, doc.kind) {
+                    (Command::Tables, Kind::Markdown) => apply(&text, &table_edits(&text, &doc.page.elements())),
+                    (Command::Tables, _) => { self.say(ctx, "Tables can only be tidied in Markdown documents."); return }
+                    (_, Kind::Markdown) => apply(&text, &sentence_edits(&text, &doc.page.elements())),
+                    _ => format_plain(&text),
+                };
+                let changed = next != text;
+                if changed { doc.page.replace(next) }
+                self.say(ctx, match (command, changed) {
+                    (Command::Tables, true) => "Tables tidied",
+                    (Command::Tables, false) => "Every table is already tidy.",
+                    (_, true) => "One sentence per line",
+                    (_, false) => "Already one sentence per line.",
+                });
+            }
+            Command::Present => {
+                self.presenting = !self.presenting;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.presenting));
+            }
+            Command::Find => { let old = self.search.take().unwrap_or_default(); self.search = Some(Search { focus: true, ..old }) }
+            Command::FoldAll | Command::UnfoldAll => doc.page.fold_all(command == Command::FoldAll),
+            Command::Files => self.files_open = !self.files_open,
+            Command::Larger | Command::Smaller => {
+                let by = if command == Command::Larger { 1.0 } else { -1.0 };
+                self.settings.font_size = (self.settings.font_size + by).clamp(*SIZES.start(), *SIZES.end());
+            }
+            Command::Settings => self.settings_open = true,
+            Command::Palette => self.palette = Some((String::new(), 0)),
+        }
+        if !matches!(command, Command::Find | Command::Settings | Command::Palette) { self.focus = true }
+    }
+
+    fn keys(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        // A question or list is waiting; nothing may change underneath it.
+        if self.ask.is_some() || self.palette.is_some() || self.settings_open { return }
+        let plus = key(CTRL, Key::Plus).map(|k| (Command::Larger, "", Some(k)));
+        let mut all: Vec<_> = COMMANDS.into_iter().chain(plus).filter_map(|(c, _, k)| Some((c, k?))).collect();
+        // Longer combinations first: Ctrl+S also matches while Shift is held.
+        all.sort_by_key(|(_, k)| !k.modifiers.shift);
+        let pressed = ctx.input_mut(|i| all.iter().find(|(_, k)| i.consume_shortcut(k)).map(|(c, _)| *c));
+        if let Some(command) = pressed { self.run(ctx, frame, command) }
+        else if self.search.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) { self.search = None; self.focus = true }
+        else if self.presenting && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) { self.run(ctx, frame, Command::Present) }
+    }
+
+    // ---------- The window ----------
+
+    fn top(&mut self, ui: &mut Ui) -> Option<Command> {
+        let mut chosen = None;
+        let mut close = None;
+        let mut open = None;
+        ui.horizontal(|ui| {
+            let files = ui.selectable_label(self.files_open, "Files").on_hover_text(hint(ui.ctx(), Command::Files));
+            if files.clicked() { chosen = Some(Command::Files) }
+            ui.separator();
+            let room = (ui.available_width() - 210.0).max(80.0);
+            ScrollArea::horizontal().max_width(room).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (index, doc) in self.docs.iter().enumerate() {
+                    let tab = ui.selectable_label(index == self.active, &doc.name);
+                    if index == self.active && self.focus { tab.scroll_to_me(None) }
+                    if tab.clicked() { open = Some(index) }
+                    if tab.middle_clicked() { close = Some(index) }
+                    let words = if doc.dirty() { format!("Close {} (not saved)", doc.name) } else { format!("Close {}", doc.name) };
+                    let cross = ui.add(Button::new(if doc.dirty() { "•" } else { "×" }).frame(false).min_size(vec2(20.0, 24.0))).on_hover_text(&words);
+                    cross.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &words));
+                    if cross.clicked() { close = Some(index) }
+                    ui.add_space(6.0);
+                }
+            }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Settings").clicked() { chosen = Some(Command::Settings) }
+                if ui.button("Commands").on_hover_text(hint(ui.ctx(), Command::Palette)).clicked() { chosen = Some(Command::Palette) }
+            });
+        });
+        if let Some(index) = open.or(close) { self.go(index) }
+        if close.is_some() { chosen = Some(Command::Close) }
+        chosen
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, p: &Palette) -> Option<Command> {
+        let mut chosen = None;
+        let mut open = None;
+        ui.add_space(4.0);
+        ui.horizontal(|ui| for (words, command) in [("New", Command::New), ("Open", Command::Open), ("Save", Command::Save)] {
+            if ui.button(words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
+        });
+        ui.add_space(8.0);
+        if let Some(folder) = &self.folder {
+            ui.label(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong());
+            let here = self.docs[self.active].path.as_deref();
+            ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+                if folder.files.is_empty() { ui.label(RichText::new("No Markdown or text files in this folder.").color(p.soft)); }
+                for file in &folder.files {
+                    let inside = file.strip_prefix(&folder.path).unwrap_or(file);
+                    let mut words = egui::text::LayoutJob::default();
+                    let font = egui::FontId::proportional(14.0);
+                    words.append(&file.file_name().unwrap_or_default().to_string_lossy(), 0.0, egui::TextFormat::simple(font, p.ink));
+                    if let Some(parent) = inside.parent().filter(|d| !d.as_os_str().is_empty()) { words.append(&parent.display().to_string(), 8.0, egui::TextFormat::simple(egui::FontId::proportional(12.0), p.soft)) }
+                    let row = ui.add(Button::selectable(here == Some(file), words).truncate().min_size(vec2(ui.available_width(), 0.0)));
+                    if row.on_hover_text(inside.display().to_string()).clicked() { open = Some(file.clone()) }
+                }
+            });
+        } else { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
+        ui.add_space(4.0);
+        if ui.button(if self.folder.is_some() { "Open another folder" } else { "Open folder" }).clicked() { chosen = Some(Command::OpenFolder) }
+        if let Some(path) = open { self.open(ui.ctx(), &path) }
+        chosen
+    }
+
+    fn finder(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(search) = &mut self.search else { return };
+        let page = &mut self.docs[self.active].page;
+        let found = matches(&page.text, &search.text);
+        let mut step = 0_isize;
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            let field = ui.add(TextEdit::singleline(&mut search.text).hint_text("Find").desired_width(200.0));
+            if std::mem::take(&mut search.focus) { field.request_focus() }
+            if field.changed() { search.at = 0; step = 1 }
+            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 }; field.request_focus() }
+            let words = if search.text.is_empty() { String::new() } else if found.is_empty() { "Nothing found".into() } else { format!("{} of {}", search.at.clamp(1, found.len()), found.len()) };
+            ui.add_sized([90.0, 20.0], egui::Label::new(RichText::new(words).color(p.soft)));
+            if ui.button("Previous").clicked() { step = -1 }
+            if ui.button("Next").clicked() { step = 1 }
+            ui.add_space(8.0);
+            ui.add(TextEdit::singleline(&mut search.with).hint_text("Replace with").desired_width(160.0));
+            if ui.add_enabled(!found.is_empty(), Button::new("Replace")).clicked() && let Some(span) = found.get(search.at.max(1) - 1) {
+                let next = apply(&page.text, &[(span.clone(), search.with.clone())]);
+                page.replace(next);
+                page.select(span.start..span.start + search.with.len());
+            }
+            if ui.add_enabled(!found.is_empty(), Button::new("Replace all")).clicked() {
+                let edits: Vec<_> = found.iter().map(|span| (span.clone(), search.with.clone())).collect();
+                let next = apply(&page.text, &edits);
+                page.replace(next);
+            }
+            if ui.button("Done").clicked() { close = true }
+        });
+        // The text may have changed since the list was made at the top.
+        let found = matches(&page.text, &search.text);
+        if step != 0 && !found.is_empty() {
+            let now = search.at as isize - 1;
+            search.at = (if search.at == 0 { found.iter().position(|s| s.start >= page.cursor).unwrap_or(0) as isize } else { now + step }).rem_euclid(found.len() as isize) as usize + 1;
+            page.select(found[search.at - 1].clone());
+        }
+        if close { self.search = None; self.focus = true }
+    }
+
+    fn question(&mut self, ctx: &Context, frame: &eframe::Frame, p: &Palette) {
+        let Some(ask) = self.ask else { return };
+        let (Ask::Unsaved(id, then) | Ask::Changed(id, then)) = ask;
+        let Some(index) = self.index(id) else { self.ask = None; return };
+        let name = self.docs[index].name.clone();
+        let (title, detail, answers) = match ask {
+            Ask::Unsaved(..) => (format!("Save changes to {name}?"), "If you don't save, your changes are lost.", ["Save", "Don't save"]),
+            Ask::Changed(..) => (format!("{name} changed outside {APP}"), "Another program saved this file after you opened it.", ["Keep my version", "Use the other version"]),
+        };
+        let mut answer = None;
+        let modal = Modal::new(Id::unique("question")).frame(sheet(p)).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(title);
+            ui.label(RichText::new(detail).color(p.soft));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                for (index, words) in answers.into_iter().enumerate() {
+                    let button = ui.add(if index == 0 { Button::new(RichText::new(words).color(p.page)).fill(p.accent) } else { Button::new(words) });
+                    if index == 0 && matches!(ask, Ask::Unsaved(..)) && ui.memory(|m| m.focused().is_none_or(|f| f == self.docs[self.active].page.id)) { button.request_focus() }
+                    if button.clicked() { answer = Some(index) }
+                }
+                if ui.button("Cancel").clicked() { answer = Some(2) }
+            });
+        });
+        let Some(answer) = answer.or(modal.should_close().then_some(2)) else { return };
+        self.ask = None;
+        self.focus = true;
+        match (ask, answer) {
+            (Ask::Unsaved(..), 0) => self.save(ctx, frame, id, false, then),
+            (Ask::Unsaved(..), 1) => { self.given_up.insert(id); self.after(ctx, frame, id, then) }
+            (Ask::Changed(..), 0) => if let Some(path) = self.docs[index].path.clone() { self.write(ctx, frame, id, path, then) },
+            (Ask::Changed(..), 1) => if reload(&mut self.docs[index]) { self.after(ctx, frame, id, then) } else { self.say(ctx, format!("{name} can't be read any more, so your version stays open.")) },
+            _ => self.given_up.clear(),
+        }
+    }
+
+    fn command_list(&mut self, ctx: &Context, p: &Palette) -> Option<Command> {
+        let (words, at) = self.palette.as_mut()?;
+        let mut chosen = None;
+        let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+        let modal = Modal::new(Id::unique("commands")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let field = ui.add(TextEdit::singleline(words).hint_text("What do you want to do?").desired_width(f32::INFINITY));
+            field.request_focus();
+            if field.changed() { *at = 0 }
+            let lower = words.to_lowercase();
+            let shown: Vec<_> = COMMANDS.iter().filter(|(c, title, _)| *c != Command::Palette && lower.split_whitespace().all(|w| title.to_lowercase().contains(w))).collect();
+            if shown.is_empty() { ui.label(RichText::new("No command matches.").color(p.soft)); return }
+            *at = (*at + shown.len() + usize::from(down) - usize::from(up)) % shown.len();
+            ScrollArea::vertical().max_height(380.0).show(ui, |ui| for (index, (command, title, shortcut)) in shown.iter().enumerate() {
+                let keys = shortcut.map(|k| ctx.format_shortcut(&k)).unwrap_or_default();
+                let row = ui.add(Button::selectable(index == *at, *title).shortcut_text(keys).min_size(vec2(ui.available_width(), 28.0)));
+                if index == *at && (up || down) { row.scroll_to_me(None) }
+                if row.clicked() || (enter && index == *at) { chosen = Some(*command) }
+            });
+        });
+        if chosen.is_some() || modal.should_close() { self.palette = None; self.focus = true }
+        chosen
+    }
+
+    fn settings_window(&mut self, ctx: &Context, frame: &eframe::Frame, p: &Palette) {
+        if !self.settings_open { return }
+        let s = &mut self.settings;
+        let (mut done, mut add, mut remove) = (false, false, None);
+        let mut looks = vec![(Look::System, "Same as the computer"), (Look::Light, "Light"), (Look::Paper, "Calliope Paper"), (Look::Dark, "Dark")];
+        looks.extend(self.themes.iter().map(|t| (Look::Own(t.name.clone()), t.name.as_str())));
+        let row = |ui: &mut Ui, label: &str, hint: &str, control: &mut dyn FnMut(&mut Ui) -> egui::Response| {
+            ui.columns_const(|[left, right]| {
+                let words = left.vertical(|ui| {
+                    let words = ui.label(label);
+                    if !hint.is_empty() { ui.label(RichText::new(hint).small().color(p.soft)); }
+                    words
+                }).inner;
+                right.with_layout(Layout::right_to_left(Align::Min), |ui| control(ui).labelled_by(words.id));
+            });
+            ui.add_space(4.0);
+        };
+        let modal = Modal::new(Id::unique("settings")).frame(sheet(p)).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.horizontal(|ui| {
+                ui.heading("Settings");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.add(Button::new(RichText::new("Done").color(p.page)).fill(p.accent)).clicked() { done = true });
+            });
+            ui.separator();
+            let room = (ctx.content_rect().height() - 160.0).clamp(160.0, 620.0);
+            ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| egui::Frame::new().inner_margin(egui::Margin { right: 18, left: 2, ..Default::default() }).show(ui, |ui| {
+                let title = |ui: &mut Ui, words: &str| { ui.add_space(10.0); ui.label(RichText::new(words).strong().color(p.accent)); };
+                title(ui, "Look");
+                row(ui, "Colours", "", &mut |ui| choice(ui, "colours", &mut s.look, &looks));
+                row(ui, "Your themes", "Any VS Code colour theme file works here.", &mut |ui| { let button = ui.button("Add a theme…"); add |= button.clicked(); button });
+                for theme in &self.themes {
+                    ui.horizontal(|ui| {
+                        let (swatch, _) = ui.allocate_exact_size(vec2(30.0, 18.0), egui::Sense::hover());
+                        ui.painter().rect(swatch, 4.0, theme.palette.page, egui::Stroke::new(1.0, p.soft), egui::StrokeKind::Inside);
+                        for (at, colour) in [theme.palette.ink, theme.palette.accent, theme.palette.string].into_iter().enumerate() { ui.painter().circle_filled(swatch.left_center() + vec2(8.0 + at as f32 * 7.0, 0.0), 2.5, colour); }
+                        ui.label(&theme.name);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| if self.removing.as_ref() == Some(&theme.name) {
+                            if ui.button("Keep").clicked() { self.removing = None }
+                            if ui.button(RichText::new("Delete its file").color(p.caution)).clicked() { remove = Some(theme.clone()) }
+                        } else if ui.button("Remove").clicked() { self.removing = Some(theme.name.clone()) });
+                    });
+                }
+                ui.add_space(4.0);
+                row(ui, "Text size", "", &mut |ui| ui.add(Slider::new(&mut s.font_size, SIZES).integer()));
+                row(ui, "Live rendering", "Off shows the plain Markdown.", &mut |ui| switch(ui, &mut s.enabled));
+                row(ui, "Strength of faint symbols", "How visible symbols are on the line you are editing.", &mut |ui| ui.add(Slider::new(&mut s.ghost_opacity, 0.0..=1.0).step_by(0.05)));
+                title(ui, "Show formatted");
+                for (get, label, hint) in FORMATTED { row(ui, label, hint, &mut |ui| switch(ui, get(s))) }
+                title(ui, "Tables, pictures and diagrams");
+                for (get, label, hint) in EXTRAS { row(ui, label, hint, &mut |ui| switch(ui, get(s))) }
+                row(ui, "Draw diagrams as", "", &mut |ui| choice(ui, "diagrams", &mut s.diagram_style, &[(DiagramStyle::Auto, "Pictures if possible"), (DiagramStyle::Picture, "Pictures"), (DiagramStyle::Text, "Text")]));
+            }));
+        });
+        if done || modal.should_close() { self.settings_open = false; self.removing = None; self.focus = true }
+        if add { self.dialog(ctx, frame, |d| {
+            let answer = d.add_filter("VS Code colour themes", &["json", "jsonc"]).pick_files();
+            Box::pin(async move { answer.await.map(|f| Reply::Themes(f.iter().map(|f| f.path().into()).collect())) })
+        }) }
+        if let Some(theme) = remove {
+            self.removing = None;
+            match fs::remove_file(&theme.path) {
+                Ok(()) => { if self.settings.look == Look::Own(theme.name.clone()) { self.settings.look = Look::System } self.say(ctx, format!("Removed {}", theme.name)) }
+                Err(error) => self.say(ctx, format!("{} couldn't be removed: {}", theme.name, reason(&error))),
+            }
+            self.refresh();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let p = Palette::pick(&self.settings.look, ctx.system_theme() == Some(egui::Theme::Dark), &self.themes);
+        if self.painted != Some(p) { p.apply(&ctx); self.painted = Some(p) }
+
+        while let Ok(reply) = self.replies.1.try_recv() {
+            match reply {
+                Reply::Open(paths) => for path in paths { self.open(&ctx, &path) },
+                Reply::Themes(paths) => for path in paths { self.add_theme(&ctx, &path) },
+                Reply::Folder(path) => self.open_folder(path),
+                Reply::SaveAs(id, path, then) => self.write(&ctx, frame, id, path, then),
+            }
+        }
+        let (focused, dropped, closing) = ctx.input(|i| (
+            i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))),
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
+            i.viewport().close_requested(),
+        ));
+        if focused { self.refresh() }
+        for path in dropped { if path.is_dir() { self.open_folder(path) } else { self.open(&ctx, &path) } }
+        if closing && !self.quitting && self.docs.iter().any(Doc::dirty) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.ask.is_none() { self.palette = None; self.settings_open = false; self.given_up.clear(); self.after(&ctx, frame, 0, Then::Quit) }
+        }
+        self.keys(&ctx, frame);
+
+        let mut command = None;
+        let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6));
+        if !self.presenting {
+            command = Panel::top("top").frame(bar).show(ui, |ui| self.top(ui)).inner;
+            if self.files_open { command = Panel::left("files").frame(bar).default_size(240.0).size_range(180.0..=420.0).show(ui, |ui| self.sidebar(ui, &p)).inner.or(command) }
+            let doc = &self.docs[self.active];
+            let line = line_at(&doc.page.text, doc.page.cursor.min(doc.page.text.len()));
+            let place = format!("Line {}, column {}", doc.page.text[..line.start].matches('\n').count() + 1, doc.page.text[line.start..doc.page.cursor.min(line.end)].chars().count() + 1);
+            Panel::bottom("status").show(ui, |ui| ui.horizontal(|ui| {
+                ui.label(RichText::new(doc.kind.label()).small().color(p.soft));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(place).small().color(p.soft)));
+            }));
+        }
+        if self.search.is_some() { Panel::top("find").frame(bar).show(ui, |ui| self.finder(ui, &p)); }
+
+        let mut link = None;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| {
+            let size = if self.presenting { self.settings.font_size.max(26.0) } else { self.settings.font_size };
+            let doc = &mut self.docs[self.active];
+            let found = self.search.as_ref().map(|s| matches(&doc.page.text, &s.text)).unwrap_or_default();
+            if std::mem::take(&mut self.focus) && self.ask.is_none() { ctx.memory_mut(|m| m.request_focus(doc.page.id)) }
+            ScrollArea::vertical().id_salt(doc.id).auto_shrink(false).show(ui, |ui| {
+                let side = if self.presenting { 24.0 } else { 64.0 };
+                let width = column(size, ui.available_width() - side - 28.0);
+                let left = ((ui.available_width() - width) / 2.0).max(side).floor();
+                let height = ui.available_height();
+                ui.add_space(24.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(left);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        let folder = doc.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
+                        link = doc.page.show(ui, &Setup {
+                            settings: &self.settings, palette: &p, size, width, height: (height - 100.0).max(100.0), markdown: doc.kind == Kind::Markdown,
+                            numbers: !self.presenting, folder, found: &found,
+                        });
+                    });
+                });
+                ui.add_space(60.0);
+            });
+        });
+        if let Some(link) = link { self.follow(&ctx, &link) }
+
+        self.settings_window(&ctx, frame, &p);
+        command = self.command_list(&ctx, &p).or(command);
+        self.question(&ctx, frame, &p);
+        if let Some(command) = command { self.run(&ctx, frame, command) }
+
+        if let Some((words, until)) = &self.toast {
+            let left = until - ctx.input(|i| i.time);
+            if left <= 0.0 { self.toast = None } else {
+                egui::Area::new(Id::unique(("toast", words))).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).interactable(false).show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).fill(p.ink).inner_margin(10).show(ui, |ui| ui.label(RichText::new(words).color(p.page)));
+                });
+                ctx.request_repaint_after_secs(left as f32);
+            }
+        }
+
+        let doc = &self.docs[self.active];
+        let title = format!("{}{}{} – {APP}", if self.presenting { "[PRESENTING] " } else { "" }, doc.name, if doc.dirty() { " •" } else { "" });
+        if title != self.title { ctx.send_viewport_cmd(ViewportCommand::Title(title.clone())); self.title = title }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) { eframe::set_value(storage, "settings", &self.settings) }
+
+    // Scroll places and cursors belong to one run; the window's own size is kept separately.
+    fn persist_egui_memory(&self) -> bool { false }
+}
+
+/// Reads the file again. The text here stays when it can't be read.
+fn reload(doc: &mut Doc) -> bool {
+    let Some(path) = &doc.path else { return false };
+    let Some((text, encoding)) = fs::read(path).ok().and_then(|bytes| files::decode(&bytes)) else { return false };
+    doc.modified = files::modified(path);
+    doc.encoding = encoding;
+    doc.page.replace(text.clone());
+    doc.saved = text;
+    true
+}
+
+fn themes_folder() -> Option<PathBuf> { eframe::storage_dir("inkline").map(|d| d.join("themes")) }
+
+fn matches(text: &str, words: &str) -> Vec<Span> {
+    if words.is_empty() { return vec![] }
+    // Capitals are ignored, as long as that leaves every letter in its place.
+    let lower = text.to_lowercase();
+    let (text, words) = if lower.len() == text.len() { (lower.as_str(), words.to_lowercase()) } else { (text, words.to_string()) };
+    text.match_indices(&words).map(|(at, found)| at..at + found.len()).collect()
+}
+
+fn choice<T: PartialEq + Clone>(ui: &mut Ui, id: &str, value: &mut T, all: &[(T, &str)]) -> egui::Response {
+    let now = all.iter().find(|(v, _)| v == value).map_or("", |(_, words)| words);
+    egui::ComboBox::from_id_salt(id).width(170.0).selected_text(now).show_ui(ui, |ui| for (v, words) in all { ui.selectable_value(value, v.clone(), *words); }).response
+}
+
+fn sheet(p: &Palette) -> egui::Frame { egui::Frame::new().fill(p.page).stroke(egui::Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(20) }
+
+/// An on and off switch, which shows its state more clearly than a tick.
+fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(38.0, 22.0), egui::Sense::click());
+    if response.clicked() { *on = !*on; response.mark_changed() }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, ""));
+    let how = ui.ctx().animate_bool_responsive(response.id, *on);
+    let visuals = ui.visuals();
+    let edge = if response.has_focus() { visuals.text_color() } else { egui::Color32::TRANSPARENT };
+    ui.painter().rect(rect, 11.0, visuals.weak_text_color().lerp_to_gamma(visuals.hyperlink_color, how), egui::Stroke::new(2.0, edge), egui::StrokeKind::Outside);
+    ui.painter().circle_filled(egui::pos2(egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, how), rect.center().y), 8.0, visuals.window_fill);
+    response
+}
+
+fn hint(ctx: &Context, command: Command) -> String {
+    COMMANDS.iter().find(|(c, ..)| *c == command).map(|(_, title, k)| format!("{title} ({})", k.map(|k| ctx.format_shortcut(&k)).unwrap_or_default())).unwrap_or_default()
+}
+
+fn reason(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => "the file doesn't exist.".into(),
+        io::ErrorKind::PermissionDenied => "you don't have permission.".into(),
+        io::ErrorKind::StorageFull => "the disk is full.".into(),
+        _ => error.to_string(),
+    }
+}
+
+/// Windows answers with `\\?\C:\…`, which nobody types and links can't be built on.
+fn plain(path: PathBuf) -> PathBuf {
+    path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC")).map(PathBuf::from).unwrap_or(path)
+}
+
+fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default().with_app_id("inkline").with_inner_size([1180.0, 800.0]).with_min_inner_size([520.0, 360.0]).with_drag_and_drop(true);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) { viewport = viewport.with_icon(icon) }
+    eframe::run_native(APP, eframe::NativeOptions { viewport, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

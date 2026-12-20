@@ -1,0 +1,144 @@
+use std::collections::BTreeSet;
+use inkline::{markdown::{CalloutKind, Kind, Room, parse}, settings::{Look, Settings}, style::{Mark, Op, View, job, style}, theme::Palette};
+
+fn with<T>(text: &str, cursor: usize, settings: &Settings, folds: &BTreeSet<usize>, f: impl FnOnce(&inkline::style::Styled, &View) -> T) -> T {
+    let palette = Palette::pick(&Look::Light, false, &[]);
+    let view = View { settings, palette: &palette, size: 16.0, width: 800.0, cursor: Some(cursor), folds, picture: &|_| None, found: &[] };
+    f(&style(text, &parse(text), &view), &view)
+}
+
+/// What a reader sees: hidden symbols gone, stand-ins shown, faint text in {braces}.
+fn seen_with(text: &str, cursor: usize, settings: &Settings) -> String {
+    with(text, cursor, settings, &BTreeSet::new(), |styled, view| {
+        // Every document must also survive being laid out: the pieces cover the text exactly, in order.
+        let job = job(text, styled, view);
+        assert!(job.sections.windows(2).all(|w| w[0].byte_range.end == w[1].byte_range.start));
+        assert_eq!(job.sections.last().map_or(0, |s| s.byte_range.end.0), text.len());
+
+        let mut out = String::new();
+        for (i, c) in text.char_indices() {
+            for mark in &styled.marks {
+                match mark {
+                    Mark::Task { at, done } if at.start == i => out.push(if *done { '☑' } else { '☐' }),
+                    Mark::Bullet { at } if at.start == i => out.push('•'),
+                    Mark::Callout { at, kind, .. } if *at == i => out.push(if *kind == CalloutKind::Note { 'ⓘ' } else { '◇' }),
+                    _ => {}
+                }
+            }
+            let has = |want: &dyn Fn(&Op) -> bool| styled.ops.iter().any(|(span, op)| span.contains(&i) && want(op));
+            if has(&|op| matches!(op, Op::Hide | Op::Blank)) { continue }
+            let ghost = |at: usize| styled.ops.iter().any(|(span, op)| span.contains(&at) && *op == Op::Fade(settings.ghost_opacity));
+            if ghost(i) && (i == 0 || !ghost(i - 1)) { out.push('{') }
+            out.push(c);
+            if ghost(i) && !ghost(i + c.len_utf8()) { out.push('}') }
+        }
+        out
+    })
+}
+fn seen(text: &str, cursor: usize) -> String { seen_with(text, cursor, &Settings::default()) }
+
+#[test]
+fn symbols_hide_then_fade_then_show() {
+    let text = "a **bold** b\n";
+    assert_eq!(seen(text, text.len()), "a bold b\n");
+    assert_eq!(seen(text, 0), "a {**}bold{**} b\n");
+    assert_eq!(seen(text, 6), text);
+}
+
+#[test]
+fn every_element_hides_its_symbols() {
+    for (text, want) in [
+        ("# Title\n", "Title\n"), ("## Closed ##\n", "Closed\n"), ("*i* ~~s~~ ***both***\n", "i s both\n"),
+        ("`code` ``a`b``\n", "code a`b\n"), ("[text](https://x.y \"t\")\n", "text\n"), ("<https://x.y>\n", "https://x.y\n"),
+        ("- one\n* two\n\n", "• one\n• two\n\n"), ("1. one\n\n", "1. one\n\n"), ("- [ ] a\n- [x] b\n\n", "☐ a\n☑ b\n\n"),
+        ("> quote\n> > deep\n\n", "quote\ndeep\n\n"), ("a\n\n---\n", "a\n\n\n"),
+        ("[[note]] [[a/b|Label]]\n", "note Label\n"), ("> [!NOTE]\n> body\n\n", "ⓘNOTE\nbody\n\n"),
+        ("> [!tip]- Mine\n> body\n\n", "◇Mine\nbody\n\n"), ("---\n# no\n---\n# Yes\n\n", "---\n# no\n---\nYes\n\n"),
+        ("# Привет **мир** 👋🏽\n\n", "Привет мир 👋🏽\n\n"),
+    ] {
+        assert_eq!(seen(text, text.len()), want, "{text}");
+    }
+}
+
+#[test]
+fn look_alikes_are_left_alone() {
+    for text in ["[word] and \\[[x]]\n", "[[a|b|c]] [[x#y]]\n", "    - [ ] code\n", "[!OTHER]x\n", ""] { assert_eq!(seen(text, text.len()), text) }
+}
+
+#[test]
+fn switches_turn_elements_off() {
+    let off = |change: fn(&mut Settings)| { let mut s = Settings::default(); change(&mut s); s };
+    assert_eq!(seen_with("# T\n", 4, &off(|s| s.headings = false)), "# T\n");
+    assert_eq!(seen_with("- [ ] a\n\n", 9, &off(|s| s.tasks = false)), "- [ ] a\n\n");
+    assert_eq!(seen_with("# T **b**\n", 10, &off(|s| s.enabled = false)), "# T **b**\n");
+}
+
+#[test]
+fn only_the_edited_line_of_a_quote_shows_its_mark() {
+    assert_eq!(seen("> one\n> two\n\n", 9), "one\n> two\n\n");
+}
+
+#[test]
+fn tables_hide_pipes_except_on_the_edited_row() {
+    let on = Settings { tables: true, ..Default::default() };
+    let text = "| a | b |\n|---|---|\n| 1 | 2 |\n\n";
+    assert_eq!(seen_with(text, text.len(), &on), " a  b \n\n 1  2 \n\n");
+    assert_eq!(seen_with(text, 2, &on), "| a | b |\n{|---|---|}\n 1  2 \n\n");
+}
+
+#[test]
+fn folded_callouts_take_no_room() {
+    let text = "> [!NOTE] T\n> one\n>\n> two\n\nafter\n";
+    with(text, text.len(), &Settings::default(), &BTreeSet::from([0]), |styled, view| {
+        let job = job(text, styled, view);
+        let height = |at: usize| job.sections.iter().find(|s| s.byte_range.contains(&eframe::egui::text::ByteIndex(at))).and_then(|s| s.format.line_height);
+        assert_eq!(height(text.find("one").unwrap()), Some(0.0));
+        assert_eq!(height(text.find("two").unwrap()), Some(0.0));
+        assert_eq!(height(text.find("after").unwrap()), Some(26.0));
+    });
+}
+
+#[test]
+fn diagrams_take_the_place_of_their_source() {
+    let on = Settings { diagrams: true, ..Default::default() };
+    let text = "```mermaid\ngraph LR\n A-->B\n```\n\n";
+    let drawn = |cursor: usize| with(text, cursor, &on, &BTreeSet::new(), |styled, _| styled.marks.iter().any(|m| matches!(m, Mark::Diagram { size: [w, h], .. } if *w > 50.0 && *h > 20.0)));
+    assert!(drawn(text.len()));
+    assert!(!drawn(15));
+    with("```mermaid\nnonsense\n```\n\n", 25, &on, &BTreeSet::new(), |styled, _| {
+        assert!(styled.marks.iter().any(|m| matches!(m, Mark::Code { problem: Some(_), .. })));
+    });
+}
+
+#[test]
+fn unpadded_tables_line_up() {
+    let on = Settings { tables: true, ..Default::default() };
+    for (text, right) in [("| Action | Keys |\n| --- | --- |\n| Find | Ctrl+Shift+F |\n| Split right | a \\| b |\n\n", false), ("a|b\n-|-:\nlong one|1\nx|22\n\n", true)] {
+        with(text, text.len(), &on, &BTreeSet::new(), |styled, view| {
+            let job = job(text, styled, view);
+            // Where a letter lands: every letter is equally wide, and sections can add room in front.
+            let x = |at: usize| job.sections.iter().take_while(|s| s.byte_range.start.0 <= at).filter(|s| s.byte_range.start.0 >= text[..at].rfind('\n').map_or(0, |i| i + 1))
+                .map(|s| s.leading_space).sum::<f32>() + (at - text[..at].rfind('\n').map_or(0, |i| i + 1)) as f32 * 16.0 * inkline::style::LETTER;
+            let same = |a: f32, b: f32| assert!((a - b).abs() < 0.1, "{a} {b}");
+            if right { same(x(text.find("1\n").unwrap()), x(text.find("2\n").unwrap())) }
+            else { for cell in ["Ctrl+Shift+F", "a \\|"] { same(x(text.find("Keys").unwrap()), x(text.find(cell).unwrap())) } }
+        });
+    }
+}
+
+#[test]
+fn simple_html_hides_its_tags() {
+    for (text, want) in [
+        ("<h1 align=\"center\">Kinglet</h1>\n\nend", "Kinglet\n\nend"),
+        ("<p align='center'>A <a href=\"https://x.y?a=1&amp;b\">link</a>, <b>bold</b><br>\nnext</p>\n\nend", "A link, bold\nnext\n\nend"),
+        ("Press <kbd>Ctrl</kbd> and <em>wait</em>.\n\nend", "Press Ctrl and wait.\n\nend"),
+        ("<div align=center>\n\n# Title\n\n</div>\n\nend", "\n\nTitle\n\n\n\nend"),
+        // What isn't understood, closed or HTML at all stays as it is.
+        ("a <blink>b</blink> <b>c 1 < 2 <!-- <i>d</i> -->\n\nend", "a <blink>b</blink> <b>c 1 < 2 <!-- <i>d</i> -->\n\nend"),
+        ("`<b>x</b>`\n\nend", "<b>x</b>\n\nend"), ("<p a=\"\n\nend", "<p a=\"\n\nend"), ("</p></p>\n\nend", "</p></p>\n\nend"),
+    ] { assert_eq!(seen(text, text.len()), want, "{text}") }
+    let text = "<p align=\"center\">mid</p>\n\nend";
+    with(text, text.len(), &Settings::default(), &BTreeSet::new(), |styled, _| assert_eq!(styled.sides, [(0, 0.5)]));
+    assert!(parse("<a href=\"https://x.y?a=1&amp;b\">l</a>").iter().any(|e| matches!(&e.kind, Kind::Link { url, .. } if url == "https://x.y?a=1&b")));
+    assert!(parse("<img src=\"a.svg\" width=\"112\" alt='Logo'>").iter().any(|e| matches!(&e.kind, Kind::Image { url, alt, room: Room::Exact(112.0) } if url == "a.svg" && alt == "Logo")));
+}

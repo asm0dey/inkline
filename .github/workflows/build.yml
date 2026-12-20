@@ -1,0 +1,51 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p release/inkline/assets
+          cp -r target/release/inkline install-linux.sh README.md LICENSE release/inkline
+          cp -r assets/icon.svg assets/linux release/inkline/assets
+          tar -C release -czf release/inkline-linux-x86_64.tar.gz inkline
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory release | Out-Null
+          Compress-Archive target/release/inkline.exe, README.md, LICENSE release/inkline-windows-x86_64.zip
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          app=release/Inkline.app/Contents
+          mkdir -p "$app/MacOS" "$app/Resources" icon.iconset
+          cp target/release/inkline "$app/MacOS/"
+          cp assets/macos/Info.plist "$app/"
+          for size in 16 32 128 256; do sips -z $size $size assets/icon.png --out "icon.iconset/icon_${size}x${size}.png"; done
+          iconutil -c icns icon.iconset -o "$app/Resources/inkline.icns"
+          codesign --force --sign - release/Inkline.app
+          ditto -c -k --keepParent release/Inkline.app release/inkline-macos-arm64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inkline-${{ runner.os }}
+          path: release/inkline-*
+          if-no-files-found: error

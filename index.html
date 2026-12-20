@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Served: load files from the site root at any address. Opened from disk: next to this file. -->
+<base href="/">
+<script>if (location.protocol === "file:") document.querySelector("base").remove()</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inkline – a native Markdown editor</title>
+<meta name="description" content="A native Markdown editor that shows your text formatted while you write it.">
+<link rel="icon" href="assets/icon.svg">
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #fff; color: #000; font: 13px/1.6 "Segoe UI Web (West European)", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", sans-serif; overflow-wrap: break-word }
+  a { color: #0078d4 }
+  a:focus-visible { outline: 3px solid #000; outline-offset: 2px }
+  .wrap { max-width: 1140px; margin: 0 auto }
+  .top { background: #232323; color: #fff }
+  .top .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; padding: 12px 7px }
+  .top a { color: #4db2ff }
+
+  .hero { background: #5f62ee; color: #fff; font-size: 14px }
+  .hero .wrap { display: flex; gap: 35px; min-height: 300px; padding: 33px 0 32px 2px }
+  .hero img { flex: none; width: 128px; height: 128px }
+  .hero p { max-width: 608px; margin: 0; line-height: 21px }
+  h1 { margin: 0; font-size: 26px; font-weight: 600; line-height: 35px }
+  .facts { font-size: 14px }
+  .hero .tagline { margin: 24px 0 }
+  .hero h2 { margin: 0; font-size: 16px; line-height: 23px }
+  .get { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px }
+  .get a { color: #fff }
+  .get .button { padding: 6px 13px; border-radius: 3px; background: #fff; color: #222; text-decoration: none }
+  .get .button:hover { background: #ebebeb }
+  .hero a:focus-visible, .top a:focus-visible { outline-color: #fff }
+
+  .tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid #ccc; padding-top: 4px; font-size: 16px }
+  .tabs a { padding: 6px 16px; color: #333; text-decoration: none; line-height: 28px }
+  .tabs a:first-child { border-bottom: 2px solid #106ebe; margin-bottom: -1px; color: #106ebe }
+  .tabs a:hover { color: #106ebe }
+
+  .columns { display: grid; grid-template-columns: 711px 1fr; gap: 39px; padding: 32px 0 40px 23px }
+  main { min-width: 0; color: #222; font-size: 14px }
+  main h2, main h3 { line-height: 1.6 }
+  main h2 { margin: 38px 0 16px; padding-bottom: 4px; border-bottom: 1px solid #ebebeb; font-size: 19.25px; line-height: 29px }
+  main h2:first-child { margin-top: 0; font-size: 21px; line-height: 31px }
+  main h3 { margin: 18px 0 16px; font-size: 17.5px; line-height: 28px }
+  main p { margin: 14px 0 }
+  main ul, main ol { margin: 14px 0; padding-left: 40px }
+  .shot { display: block; width: 100%; height: auto; border: 1px solid #ebebeb }
+  code, pre { font-family: Consolas, "Liberation Mono", Menlo, monospace }
+  code { padding: 2.8px 3.2px; border-radius: 3px; background: #0000000a }
+  pre { overflow-x: auto; padding: 16px; background: #f7f7f7; font-size: 11.9px; line-height: 1.45 }
+  .scroll { overflow-x: auto }
+  table { border-collapse: collapse }
+  main table { color: #000; font-size: 16px; line-height: 19px }
+  main th, main td { padding: 6px 13px; border: 1px solid #ddd; text-align: left }
+  main th { text-align: center }
+  main tbody tr:nth-child(even) { background: #f8f8f8 }
+  blockquote { margin: 14px 0; padding: 0 15px; border-left: 4px solid #ddd }
+
+  aside { font-size: 14px }
+  aside h2 { margin: 16px 0 0; color: #555; font-size: 16px; line-height: 23px }
+  aside h2:first-child { margin-top: 0 }
+  aside ul { margin: 0; padding: 0; list-style: none; line-height: 20px }
+  aside p { margin: 0; color: #666 }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px 6px; padding-top: 3px }
+  .tags li { padding: 1px 6px; border: 1px solid #ddd; border-radius: 3px; color: #333; font-size: 13px; line-height: 21px }
+  aside table { color: #666; font-size: 12px; line-height: 22px }
+  aside th { padding: 0 18px 0 0; font-weight: 400; text-align: left }
+  aside td { padding: 0 }
+
+  footer { padding: 0; font-size: 12px; color: #595958 }
+  footer > * { max-width: 1140px }
+  footer ul { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 16px; margin: 0 auto; padding: 27px 16px 0; list-style: none }
+  footer a { color: #595958 }
+  footer p { margin: 0 auto; padding: 10px 16px 27px; text-align: right }
+
+  @media (max-width: 1180px) {
+    .wrap { padding-left: 24px; padding-right: 24px }
+    .top .wrap, .hero .wrap { padding-left: 24px; padding-right: 24px }
+    .tabs { margin: 0 24px; padding-left: 0; padding-right: 0 }
+    .columns { grid-template-columns: minmax(0, 1fr) 240px }
+  }
+  @media (max-width: 860px) { .columns { display: block } aside { margin-top: 38px } }
+  @media (max-width: 479px) { .hero .wrap { display: block } .hero img { display: block; width: 64px; height: 64px; margin-bottom: 16px } }
+</style>
+</head>
+<body>
+<div class="top"><div class="wrap">
+  <span>Inkline &gt; Markdown editor</span>
+  <span>Looking for the VS Code extension? <a href="https://github.com/gAmUssA/calliope-md">Get Calliope.</a></span>
+</div></div>
+<header class="hero"><div class="wrap">
+  <img src="assets/icon.svg" width="128" height="128" alt="">
+  <div>
+    <h1>Inkline</h1>
+    <p class="facts">For Linux, Windows and Mac &nbsp;|&nbsp; Free</p>
+    <p class="tagline">A native Markdown editor that shows your text formatted while you write it. The symbols stay out of sight until you need them.</p>
+    <h2>Installation</h2>
+    <p>Download it, unpack it and start it. Nothing else is needed.</p>
+    <div class="get">
+      <a class="button" href="https://github.com/asm0dey/inkline/releases/latest/download/inkline-linux-x86_64.tar.gz">Download for Linux</a>
+      <a class="button" href="https://github.com/asm0dey/inkline/releases/latest/download/inkline-windows-x86_64.zip">Download for Windows</a>
+      <a class="button" href="https://github.com/asm0dey/inkline/releases/latest/download/inkline-macos-arm64.zip">Download for Mac</a>
+      <a href="#installation">More info</a>
+    </div>
+  </div>
+</div></header>
+<nav class="tabs wrap" aria-label="On this page">
+  <a href="#overview">Overview</a>
+  <a href="#installation">Installation</a>
+  <a href="#commands">Commands</a>
+  <a href="#settings">Settings</a>
+</nav>
+<div class="columns wrap">
+<main>
+  <h2 id="overview">Write in Markdown, see it rendered</h2>
+  <p><em>An editor of its own: no browser inside, and no VS Code needed.</em></p>
+  <p>Inkline shows headings, lists, links and code in place while you type. The Markdown symbols around them are hidden, and return as soon as your cursor comes near.</p>
+  <img class="shot" src="docs/screenshot.png" width="1180" height="800" alt="Inkline with a list of notes on the left and a page with a heading, ticked tasks, a tip, a table and a diagram. On the line being edited, the Markdown symbols are faint.">
+
+  <h2 id="features">Features</h2>
+  <h3>Distraction-Free Writing</h3>
+  <ul>
+    <li><strong>One page</strong> — you write and read in the same place, without a separate preview</li>
+    <li><strong>Symbols on demand</strong> — hidden while you read, plain where you edit</li>
+    <li><strong>Your file stays yours</strong> — showing it formatted never changes what is saved</li>
+  </ul>
+  <h3>What Gets Rendered</h3>
+  <div class="scroll" tabindex="0" role="region" aria-label="What gets rendered"><table>
+    <thead><tr><th>You type</th><th>You see</th></tr></thead>
+    <tbody>
+      <tr><td><code># Heading</code></td><td><strong>Heading</strong>, larger and bold</td></tr>
+      <tr><td><code>**bold**</code></td><td><strong>bold</strong></td></tr>
+      <tr><td><code>*italic*</code></td><td><em>italic</em></td></tr>
+      <tr><td><code>~~strike~~</code></td><td><s>strike</s></td></tr>
+      <tr><td><code>`code`</code></td><td><code>code</code> on a tint</td></tr>
+      <tr><td><code>`ts:code`</code></td><td>Code in TypeScript colours</td></tr>
+      <tr><td><code>[link](address)</code></td><td>A link you can open, address hidden</td></tr>
+      <tr><td><code>[[note]]</code> / <code>[[note|Label]]</code></td><td>The note's name or label, brackets hidden</td></tr>
+      <tr><td><code>- [ ] task</code></td><td>☐ task, with a box you can click</td></tr>
+      <tr><td><code>- [x] done</code></td><td>☑ <s>done</s></td></tr>
+      <tr><td><code>&gt; quote</code></td><td><em>Italic text behind a bar</em></td></tr>
+      <tr><td><code>---</code></td><td>A dividing line</td></tr>
+      <tr><td><code>```js</code></td><td>A code block in its own colours</td></tr>
+      <tr><td><code>![text](picture)</code></td><td>The picture</td></tr>
+      <tr><td><code>&lt;p align="center"&gt;</code></td><td>Centred text; simple HTML tags are hidden</td></tr>
+      <tr><td><code>- item</code> / <code>1. item</code></td><td>Bullets and numbers</td></tr>
+      <tr><td>Details between <code>---</code> lines</td><td>Dimmed block at the top</td></tr>
+      <tr><td><code>```mermaid</code></td><td>A diagram</td></tr>
+    </tbody>
+  </table></div>
+  <h3>Three-State Visibility</h3>
+  <ol>
+    <li><strong>Hidden</strong> — the cursor is on another line</li>
+    <li><strong>Faint</strong> — the cursor is on the same line</li>
+    <li><strong>Plain</strong> — the cursor is inside the text, ready to edit</li>
+  </ol>
+  <h3>Wikilinks</h3>
+  <p>Write <code>[[ideas]]</code> to link to <code>ideas.md</code>, or <code>[[ideas|My ideas]]</code> to show a label of your own. Hold Ctrl and click to open the note.</p>
+  <p>Inkline looks beside the current file first, then in the open folder. Save a new document before you follow its links. A missing note is reported, never created.</p>
+  <h3>Callouts</h3>
+  <p>Start a quote with <code>[!NOTE]</code>, <code>[!TIP]</code>, <code>[!IMPORTANT]</code>, <code>[!WARNING]</code> or <code>[!CAUTION]</code> to get an icon, a title and a colour. The arrow beside the title folds it, and a minus sign starts it folded.</p>
+<pre tabindex="0">&gt; [!TIP]- Before you dig
+&gt; Damp soil is easier to turn.</pre>
+
+  <h2 id="installation">Installation</h2>
+  <h3>Linux</h3>
+  <ol>
+    <li>Download the Linux file and unpack it</li>
+    <li>Run the installer below; it adds Inkline to your menu</li>
+  </ol>
+<pre tabindex="0">./inkline/install-linux.sh</pre>
+  <h3>Windows</h3>
+  <ol>
+    <li>Download the Windows file and unpack it</li>
+    <li>Start <code>inkline.exe</code></li>
+  </ol>
+  <p>Windows may warn about an unknown publisher, because the program isn't signed.</p>
+
+  <h3>Mac</h3>
+  <ol>
+    <li>Download the Mac file and unpack it</li>
+    <li>Move Inkline to Applications and start it</li>
+    <li>macOS blocks the first start, because Apple hasn't checked the program: allow it in System Settings, under Privacy &amp; Security</li>
+  </ol>
+
+  <h2 id="commands">Commands</h2>
+  <div class="scroll" tabindex="0" role="region" aria-label="Commands"><table>
+    <thead><tr><th>Command</th><th>Keys</th></tr></thead>
+    <tbody>
+      <tr><td>See every command</td><td>Ctrl+Shift+P</td></tr>
+      <tr><td>Turn live rendering on or off</td><td>Ctrl+E</td></tr>
+      <tr><td>Tick or untick this task</td><td>Ctrl+Enter</td></tr>
+      <tr><td>Presentation mode</td><td>Ctrl+Shift+Enter</td></tr>
+      <tr><td>Open a folder</td><td>Ctrl+Shift+O</td></tr>
+      <tr><td>Find and replace</td><td>Ctrl+F</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="settings">Settings</h2>
+  <div class="scroll" tabindex="0" role="region" aria-label="Settings"><table>
+    <thead><tr><th>Setting</th><th>At first</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td>Colours</td><td>Same as the computer</td><td>Light, dark, Calliope Paper or a theme you add</td></tr>
+      <tr><td>Text size</td><td>16</td><td>Makes the text larger or smaller</td></tr>
+      <tr><td>Live rendering</td><td>On</td><td>Off shows the plain Markdown</td></tr>
+      <tr><td>Strength of faint symbols</td><td>0.3</td><td>How visible symbols are on the line you edit</td></tr>
+      <tr><td>Headings</td><td>On</td><td>Shows headings larger and bold</td></tr>
+      <tr><td>Bold, italic and strikethrough</td><td>On</td><td>Shows the styles in place</td></tr>
+      <tr><td>Links and note links</td><td>On</td><td>Hides addresses and brackets</td></tr>
+      <tr><td>Task boxes</td><td>On</td><td>Shows boxes you can click</td></tr>
+      <tr><td>List bullets and numbers</td><td>On</td><td>Styles the start of each item</td></tr>
+      <tr><td>Quotes</td><td>On</td><td>Puts quotes behind a bar</td></tr>
+      <tr><td>Quotes in italics</td><td>On</td><td>Slants quoted text</td></tr>
+      <tr><td>Callouts</td><td>On</td><td>Notes, tips and warnings you can fold</td></tr>
+      <tr><td>Code inside a sentence</td><td>On</td><td>Sets short code on a tint</td></tr>
+      <tr><td>Code blocks</td><td>On</td><td>Shows longer code in its own colours</td></tr>
+      <tr><td>Copy button on code blocks</td><td>On</td><td>Copies the whole block</td></tr>
+      <tr><td>Dividing lines</td><td>On</td><td>Draws a line instead of the dashes</td></tr>
+      <tr><td>Dim the details block at the top</td><td>On</td><td>Keeps it out of your way</td></tr>
+      <tr><td>Tables</td><td>On</td><td>Lines up the columns on screen, without changing the file</td></tr>
+      <tr><td>Pictures</td><td>On</td><td>Loads pictures from your disk and from websites the document names</td></tr>
+      <tr><td>Mermaid diagrams</td><td>On</td><td>Draws diagrams as pictures or as text</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="tips">Tips</h2>
+  <ul>
+    <li><strong>Click a box</strong> to tick a task</li>
+    <li><strong>Hold Ctrl and click</strong> to open a link</li>
+    <li><strong>Presentation mode</strong> shows large text and nothing else; Esc leaves it</li>
+    <li><strong>Tidy tables</strong> lines up the columns in the file itself</li>
+    <li><strong>One sentence on each line</strong> makes changes easy to compare</li>
+    <li><strong>Add a theme</strong> in Settings: any VS Code colour theme file works</li>
+  </ul>
+
+  <h2 id="requirements">Requirements</h2>
+  <ul>
+    <li>Linux from 2020 or later (Ubuntu 20.04, Debian 11, Fedora 32), on 64-bit Intel or AMD</li>
+    <li>Windows, on 64-bit Intel or AMD</li>
+    <li>macOS 11 or newer, on a Mac with an Apple chip</li>
+  </ul>
+
+  <h2 id="philosophy">Philosophy</h2>
+  <blockquote>Showing a document must never change it.</blockquote>
+  <p>Inkline keeps:</p>
+  <ul>
+    <li>Your exact Markdown</li>
+    <li>Your line endings</li>
+    <li>Changes made by other programs: it asks before saving over them</li>
+  </ul>
+
+  <h2 id="license">License</h2>
+  <p>Inkline is free under the MIT license:</p>
+  <blockquote>
+    <p>MIT License</p>
+    <p>Copyright (c) 2026 Inkline contributors<br>Colours of the Calliope Paper theme: Copyright (c) Viktor Gamov</p>
+    <p>Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:</p>
+    <p>The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.</p>
+    <p>THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</p>
+  </blockquote>
+  <p><em>An independent remake of <a href="https://github.com/gAmUssA/calliope-md">Calliope</a> by Viktor Gamov, also MIT.</em></p>
+</main>
+<aside aria-label="About Inkline">
+  <h2>Categories</h2>
+  <ul class="tags"><li>Editors</li></ul>
+  <h2>Tags</h2>
+  <ul class="tags"><li>markdown</li><li>editor</li><li>inline</li><li>writing</li><li>distraction-free</li><li>wikilinks</li><li>mermaid</li><li>native</li></ul>
+  <h2>Works with</h2>
+  <p>Linux, Windows and Mac</p>
+  <h2>Resources</h2>
+  <ul>
+    <li><a href="#installation">Installation</a></li>
+    <li><a href="#settings">Settings</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="https://github.com/asm0dey/inkline">Source code</a></li>
+    <li><a href="https://github.com/gAmUssA/calliope-md">The original extension</a></li>
+  </ul>
+  <h2>Project Details</h2>
+  <ul><li>Made with Rust and egui</li><li>Not signed</li></ul>
+  <h2>More Info</h2>
+  <table>
+    <tr><th scope="row">Version</th><td>0.1.0</td></tr>
+    <tr><th scope="row">Download size</th><td>About 30 MB</td></tr>
+    <tr><th scope="row">Price</th><td>Free</td></tr>
+  </table>
+</aside>
+</div>
+<footer>
+  <ul>
+    <li><a href="#overview">Overview</a></li>
+    <li><a href="#installation">Installation</a></li>
+    <li><a href="#requirements">Requirements</a></li>
+    <li><a href="#license">License</a></li>
+  </ul>
+  <p>This page only offers the downloads; the editor is a program of its own and doesn't run in a browser.</p>
+</footer>
+</body>
+</html>

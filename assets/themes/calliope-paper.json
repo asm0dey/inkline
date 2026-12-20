@@ -1,0 +1,32 @@
+{
+  // Calliope Paper by Viktor Gamov (MIT), reduced to the colours this program uses.
+  // To make a theme of your own, copy this file, change the name and the colours, and add it in Settings.
+  "name": "Calliope Paper",
+  "type": "light",
+  "colors": {
+    "editor.background": "#fffdf8",
+    "editor.foreground": "#282d29",
+    "sideBar.background": "#f5f2ea",
+    "sideBar.border": "#d9d7cd",
+    "descriptionForeground": "#60635b",
+    "textLink.foreground": "#913f33",
+    "textCodeBlock.background": "#f5f2ea",
+    "textBlockQuote.border": "#48614f",
+    "textBlockQuote.background": "#eef1e9",
+    "editor.selectionBackground": "#dce3d5",
+    "editor.findMatchBackground": "#e7d2b5",
+    "editorInfo.foreground": "#425e70",
+    "terminal.ansiGreen": "#3f6248",
+    "terminal.ansiMagenta": "#76516d",
+    "editorWarning.foreground": "#80591f",
+    "editorError.foreground": "#913f33"
+  },
+  "tokenColors": [
+    { "scope": "markup.heading", "settings": { "foreground": "#913f33" } },
+    { "scope": ["keyword", "storage"], "settings": { "foreground": "#913f33" } },
+    { "scope": "string", "settings": { "foreground": "#3f6248" } },
+    { "scope": "constant.numeric", "settings": { "foreground": "#80591f" } },
+    { "scope": "entity.name.function", "settings": { "foreground": "#70522f" } },
+    { "scope": "entity.name.type", "settings": { "foreground": "#48614f" } }
+  ]
+}
