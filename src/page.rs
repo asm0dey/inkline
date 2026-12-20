@@ -11,8 +11,8 @@ use crate::{
     format::toggle_task,
     markdown::{CalloutKind, Element, Kind, Span, line_at, parse},
     settings::Settings,
-    style::{LETTER, Mark, Styled, View, callout_body, callout_name, job, style},
-    theme::Palette,
+    style::{BOLD, CODE, GRID_GAP, LETTER, LINK, LINE, Mark, Styled, View, callout_body, callout_name, job, style},
+    theme::{Palette, writing},
 };
 
 pub struct Setup<'a> {
@@ -280,7 +280,7 @@ impl Canvas<'_> {
             Mark::Task { at, .. } | Mark::Bullet { at } | Mark::Rule { at } => at.clone(),
             Mark::Quote { span, .. } | Mark::Code { span, .. } => span.clone(),
             Mark::Callout { at, title_end, .. } => *at..*title_end,
-            Mark::Picture { at, .. } | Mark::Diagram { at, .. } => *at..*at,
+            Mark::Picture { at, .. } | Mark::Diagram { at, .. } | Mark::Grid { at, .. } => *at..*at,
             Mark::Table { head, rows, .. } => head.start..rows.last().map_or(head.end, |r| r.end),
         };
         if span.end > self.text.len() || !self.text.is_char_boundary(span.start) || !self.text.is_char_boundary(span.end) { return None }
@@ -390,6 +390,41 @@ impl Canvas<'_> {
                     Drawing::Failed(_) => {}
                 }
                 response.clicked().then_some(Action::Go((*code).min(self.text.len())))
+            }
+            Mark::Grid { at, cells, widths, sides } => {
+                let letter = size * LETTER;
+                let line = (size * LINE).round();
+                let left = band.left();
+                let starts: Vec<f32> = widths.iter().scan(0, |x, w| { let at = *x; *x += w + GRID_GAP; Some(left + at as f32 * letter) }).collect();
+                let right = starts.last().zip(widths.last()).map_or(left, |(x, w)| x + *w as f32 * letter);
+                let mut y = band.top() + line * 0.25;
+                for (index, row) in cells.iter().enumerate() {
+                    for (column, cell) in row.iter().enumerate().take(widths.len()) {
+                        for (k, pieces) in cell.iter().enumerate() {
+                            let mut job = LayoutJob::default();
+                            for (words, look) in pieces {
+                                let format = egui::TextFormat {
+                                    font_id: FontId::new(size, writing(index == 0 || look & BOLD != 0, false)),
+                                    color: if look & LINK != 0 { p.accent } else { p.ink },
+                                    background: if look & CODE != 0 { p.tint } else { Color32::TRANSPARENT },
+                                    background_corner_radius: CornerRadius::same(3),
+                                    ..Default::default()
+                                };
+                                job.append(words, 0.0, format);
+                            }
+                            let used = pieces.iter().map(|(w, _)| w.chars().count()).sum::<usize>().min(widths[column]);
+                            let x = starts[column] + (widths[column] - used) as f32 * letter * sides.get(column).copied().unwrap_or(0.0);
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            painter.galley(pos2(x, y + k as f32 * line + (line - galley.size().y) / 2.0), galley, p.ink);
+                        }
+                    }
+                    y += row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32 * line;
+                    let heavy = index == 0 || index + 1 == cells.len();
+                    painter.hline(left..=right, y, Stroke::new(if heavy { 2.0 } else { 1.0 }, if heavy { p.soft } else { p.line }));
+                }
+                let response = ui.interact(Rect::from_min_max(pos2(left, band.top()), pos2(right, y)), id, Sense::click()).on_hover_cursor(CursorIcon::Text);
+                response.widget_info(|| WidgetInfo::labeled(Role::Table, true, "Table"));
+                response.clicked().then_some(Action::Go(*at))
             }
             Mark::Table { divider, rows, label, align, .. } => {
                 let right = |row: &Span| self.x(row.end);

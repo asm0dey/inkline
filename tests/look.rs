@@ -142,3 +142,35 @@ fn simple_html_hides_its_tags() {
     assert!(parse("<a href=\"https://x.y?a=1&amp;b\">l</a>").iter().any(|e| matches!(&e.kind, Kind::Link { url, .. } if url == "https://x.y?a=1&b")));
     assert!(parse("<img src=\"a.svg\" width=\"112\" alt='Logo'>").iter().any(|e| matches!(&e.kind, Kind::Image { url, alt, room: Room::Exact(112.0) } if url == "a.svg" && alt == "Logo")));
 }
+
+#[test]
+fn wide_tables_wrap_instead_of_shrinking() {
+    let long = "word ".repeat(60);
+    let text = format!("| # | File | Scope |\n|---|---|---|\n| 1 | `plan.md` | {long}|\n\nend\n");
+    // While the cursor is in the table, it stays text.
+    with(&text, text.find("| 1").unwrap() + 1, &Settings::default(), &BTreeSet::new(), |styled, view| {
+        assert!(!styled.ops.iter().any(|(_, op)| matches!(op, Op::Size(s) if *s < 0.85)));
+        let job = job(&text, styled, view);
+        let row = text.find("| 1").unwrap();
+        let indent = job.sections.iter().find(|s| s.byte_range.start.0 == row).map(|s| s.wrap_indent).unwrap();
+        // Exactly where the text of the third column starts: `| # | File      | `.
+        assert!((indent - 18.0 * 16.0 * inkline::style::LETTER).abs() < 0.1, "{indent}");
+    });
+}
+
+#[test]
+fn wide_tables_become_a_grid_with_cells_wrapped_in_their_column() {
+    let long = "word ".repeat(60);
+    let text = format!("| # | File | Scope |\n|---|---|---|\n| 1 | `plan.md` | **{}** |\n\nend\n", long.trim_end());
+    with(&text, text.len(), &Settings::default(), &BTreeSet::new(), |styled, view| {
+        let Some(Mark::Grid { cells, widths, .. }) = styled.marks.iter().find(|m| matches!(m, Mark::Grid { .. })) else { panic!("no grid") };
+        let letters = (view.width / (view.size * inkline::style::LETTER)) as usize;
+        assert!(widths.iter().sum::<usize>() + inkline::style::GRID_GAP * (widths.len() - 1) <= letters, "{widths:?}");
+        assert_eq!(cells[1][1], vec![vec![("plan.md".to_string(), inkline::style::CODE)]]);
+        let scope = &cells[1][2];
+        assert!(scope.len() > 1 && scope.iter().all(|l| l.iter().map(|(w, _)| w.chars().count()).sum::<usize>() <= widths[2]));
+        assert!(scope.iter().flatten().all(|(_, look)| *look == inkline::style::BOLD));
+        // The table's own text is hidden while the grid shows.
+        assert!(styled.ops.iter().any(|(span, op)| *op == Op::Hide && span.contains(&text.find("word").unwrap())));
+    });
+}

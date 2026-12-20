@@ -50,6 +50,8 @@ pub enum Mark {
     Diagram { at: usize, code: usize, drawing: Rc<Drawing>, size: [f32; 2] },
     Table { head: Span, divider: Span, rows: Vec<Span>, label: Option<(usize, String)>, /// Where each sign goes, and the side it points to.
         align: Vec<(usize, f32)> },
+    /// A table too wide for the page, drawn as a grid: each row's cells, each cell's wrapped lines.
+    Grid { at: usize, cells: Vec<Vec<Vec<Line>>>, widths: Vec<usize>, sides: Vec<f32> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,6 +129,77 @@ pub fn code_text(text: &str, fence: &Span, code: &Span) -> String {
 }
 
 /// The room, in letters, that lines up the columns of a table whose text isn't padded.
+/// Letters between grid columns.
+pub const GRID_GAP: usize = 3;
+
+/// How a piece of a grid cell looks.
+pub const BOLD: u8 = 1;
+pub const CODE: u8 = 2;
+pub const LINK: u8 = 4;
+/// One wrapped line of a grid cell, in pieces that each look one way.
+pub type Line = Vec<(String, u8)>;
+
+/// A cell's letters without Markdown symbols, each with how it looks.
+fn plain(cell: &str) -> Vec<(char, u8)> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let (mut out, mut look) = (vec![], 0u8);
+    let add = |out: &mut Vec<(char, u8)>, t: &str, look: u8| for c in t.chars() {
+        let space = c.is_whitespace();
+        if space && out.last().is_none_or(|(l, _): &(char, u8)| *l == ' ') { continue }
+        out.push((if space { ' ' } else { c }, look));
+    };
+    for event in Parser::new(cell) {
+        match event {
+            Event::Text(t) => add(&mut out, &t, look),
+            Event::Code(t) => add(&mut out, &t, look | CODE),
+            Event::SoftBreak | Event::HardBreak | Event::InlineHtml(_) => add(&mut out, " ", look),
+            Event::Start(Tag::Strong) => look |= BOLD,
+            Event::End(TagEnd::Strong) => look &= !BOLD,
+            Event::Start(Tag::Link { .. }) => look |= LINK,
+            Event::End(TagEnd::Link) => look &= !LINK,
+            _ => {}
+        }
+    }
+    while out.last().is_some_and(|(c, _)| *c == ' ') { out.pop(); }
+    out
+}
+
+/// Column widths in letters: narrow columns keep their width, wide ones share what is left.
+fn column_widths(cells: &[Vec<Vec<(char, u8)>>], columns: usize, letters: usize) -> Vec<usize> {
+    let natural: Vec<usize> = (0..columns).map(|i| cells.iter().filter_map(|r| r.get(i)).map(Vec::len).max().unwrap_or(0).max(1)).collect();
+    let mut room = letters.saturating_sub(GRID_GAP * columns.saturating_sub(1));
+    let mut widths = natural.clone();
+    let mut left: Vec<usize> = (0..columns).collect();
+    while !left.is_empty() {
+        let share = room / left.len();
+        let (small, big): (Vec<usize>, Vec<usize>) = left.iter().partition(|&&i| natural[i] <= share);
+        if small.is_empty() { for i in big { widths[i] = share.max(4) } break }
+        for i in small { room -= natural[i] }
+        left = big;
+    }
+    widths
+}
+
+/// Breaks a cell into lines of at most `width` letters, at spaces where it can.
+fn wrap(cell: &[(char, u8)], width: usize) -> Vec<Line> {
+    let mut lines: Vec<Vec<(char, u8)>> = vec![vec![]];
+    for word in cell.split(|(c, _)| *c == ' ').filter(|w| !w.is_empty()) {
+        let mut word = word.to_vec();
+        let used = lines.last().map_or(0, Vec::len);
+        if used > 0 && used + 1 + word.len() <= width { let line = lines.last_mut().expect("one at least"); line.push((' ', word[0].1)); line.extend(word); continue }
+        if used > 0 { lines.push(vec![]) }
+        while word.len() > width { lines.last_mut().expect("one at least").extend(word.drain(..width)); lines.push(vec![]) }
+        lines.last_mut().expect("one at least").extend(word);
+    }
+    lines.into_iter().map(|line| {
+        let mut pieces: Line = vec![];
+        for (c, look) in line {
+            match pieces.last_mut() { Some((t, l)) if *l == look => t.push(c), _ => pieces.push((c.to_string(), look)) }
+        }
+        pieces
+    }).collect()
+}
+
 fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment]) -> Vec<(usize, usize)> {
     // Every cell with the spaces around it: from one `|` to the next.
     let split = |row: &Span| {
@@ -376,11 +449,38 @@ pub fn style(text: &str, elements: &[Element], view: &View) -> Styled {
                 if !s.tables { continue }
                 let lines = lines_in(text, span);
                 // A table wider than the page gets smaller letters, because wrapped rows can't be read.
-                let gaps = column_gaps(text, rows, divider, align);
-                let widest = lines.iter().map(|l| text[l.clone()].chars().count() + gaps.iter().filter(|(at, _)| l.contains(at)).map(|(_, n)| n).sum::<usize>()).max().unwrap_or(0) as f32 * letter;
-                let scale = if widest > view.width { (view.width / widest * 0.98).max(0.6) } else { 1.0 };
+                let mut gaps = column_gaps(text, rows, divider, align);
+                // Where each letter of a line lands, in letters, once the columns are lined up.
+                let column = |line: &Span, at: usize| text[line.start..at].chars().count() + gaps.iter().filter(|(g, _)| *g >= line.start && *g <= at).map(|(_, n)| n).sum::<usize>();
+                let widest = lines.iter().map(|l| column(l, l.end)).max().unwrap_or(0) as f32 * letter;
+                // A table a little too wide gets smaller letters; a much wider one keeps them readable and wraps.
+                let fit = view.width / widest * 0.98;
+                let scale = if fit < 1.0 && fit >= 0.85 { fit } else { 1.0 };
                 if scale < 1.0 { out.ops.push((span.clone(), Op::Size(scale))) }
-                out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n as f32 * letter * scale)));
+                let wide = letter * scale;
+                if widest * scale > view.width && visibility(text, view.cursor, span, None) == Seen::Rendered {
+                    // Too wide to line up as text: hide it and draw a grid whose cells wrap inside their column.
+                    let cells: Vec<Vec<Vec<(char, u8)>>> = rows.iter().map(|r| r.cells.iter().map(|c| plain(&text[c.clone()])).collect()).collect();
+                    let widths = column_widths(&cells, align.len(), (view.width / letter) as usize);
+                    let cells: Vec<Vec<Vec<Line>>> = cells.iter().map(|r| r.iter().zip(&widths).map(|(c, w)| wrap(c, *w)).collect()).collect();
+                    let height = cells.iter().map(|r| r.iter().map(Vec::len).max().unwrap_or(1).max(1)).sum::<usize>() as f32 * base + base * 0.5;
+                    let lines = line_at(text, span.start).start..line_at(text, span.end).end;
+                    out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(height))]);
+                    let sides = align.iter().map(|a| match a { Alignment::Center => 0.5, Alignment::Right => 1.0, _ => 0.0 }).collect();
+                    out.marks.push(Mark::Grid { at: span.start, cells, widths, sides });
+                    continue;
+                }
+                let wrapped = widest * scale > view.width;
+                if wrapped && let Some(head) = rows.first() {
+                    // The lined-up columns that fit stay lined up; a row wraps under the first column that doesn't fit.
+                    let fits = pipes(text, &head.span).into_iter().map(|p| column(&head.span, p)).take_while(|c| *c as f32 * wide < view.width * 0.6).last().unwrap_or(0);
+                    let line_of = |at: usize| lines.iter().find(|l| l.start <= at && at <= l.end).cloned().unwrap_or(at..at);
+                    let keep: Vec<bool> = gaps.iter().map(|(at, _)| column(&line_of(*at), *at) <= fits).collect();
+                    let mut keep = keep.into_iter();
+                    gaps.retain(|_| keep.next().unwrap_or(false));
+                    for row in rows { out.hangs.push((row.span.start, (fits + 2) as f32 * wide)) }
+                }
+                out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n as f32 * wide)));
                 let editing = visibility(text, view.cursor, span, None) != Seen::Rendered;
                 if visibility(text, view.cursor, divider, None) == Seen::Rendered {
                     out.ops.push((divider.clone(), if editing { Op::Fade(s.ghost_opacity) } else { Op::Blank }));
@@ -389,7 +489,8 @@ pub fn style(text: &str, elements: &[Element], view: &View) -> Styled {
                 for (index, row) in rows.iter().enumerate() {
                     if index == 0 { out.ops.push((row.span.clone(), Op::Bold)) }
                     if visibility(text, view.cursor, &row.span, None) != Seen::Rendered { continue }
-                    for pipe in pipes(text, &row.span) { out.ops.push((pipe..pipe + 1, Op::Blank)) }
+                    // Wrapped rows need their `|` signs to tell the columns apart.
+                    for pipe in pipes(text, &row.span) { out.ops.push((pipe..pipe + 1, if wrapped { Op::Fade(s.ghost_opacity) } else { Op::Blank })) }
                     if index > 0 { continue }
                     signs.extend(row.cells.iter().zip(align).filter_map(|(cell, side)| match side {
                         Alignment::Left => Some((cell.end, -1.0)),
