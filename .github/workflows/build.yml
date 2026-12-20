@@ -21,11 +21,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
       - run: cargo build --release --locked
+        if: runner.os != 'Linux'
+      - name: Build for Linux with glibc 2.30 or newer
+        if: runner.os == 'Linux'
+        run: |
+          pip3 install cargo-zigbuild==0.25.1 ziglang==0.17.1
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.30
       - name: Package for Linux
         if: runner.os == 'Linux'
         run: |
           mkdir -p release/inkline/assets
-          cp -r target/release/inkline install-linux.sh README.md LICENSE release/inkline
+          cp -r target/x86_64-unknown-linux-gnu/release/inkline install-linux.sh README.md LICENSE release/inkline
           cp -r assets/icon.svg assets/linux release/inkline/assets
           tar -C release -czf release/inkline-linux-x86_64.tar.gz inkline
       - name: Package for Windows
