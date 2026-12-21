@@ -115,6 +115,10 @@ struct App {
     check: Option<Check>,
 }
 
+/// What was open when the program last closed: the folder, the files with a place on disk, and the one in front.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Session { folder: Option<PathBuf>, files: Vec<PathBuf>, active: Option<PathBuf> }
+
 #[derive(Default)]
 struct Check { screenshot: Option<PathBuf>, self_test: Option<PathBuf>, frame: u32, start: usize, steps: Vec<serde_json::Value> }
 
@@ -135,11 +139,15 @@ impl App {
             palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
+        // Started with nothing named, it opens what was open last time; checks always start the same way.
+        let last: Option<Session> = (files.is_empty() && check.is_none()).then(|| cc.storage.and_then(|s| eframe::get_value(s, "session"))).flatten();
         app.check = check;
+        let files = match &last { Some(last) => last.folder.iter().chain(&last.files).filter(|p| p.exists()).cloned().collect(), None => files };
         for path in files {
             let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() { app.open_folder(path) } else { app.open(&cc.egui_ctx, &path) }
         }
+        if let Some(index) = last.and_then(|l| l.active).and_then(|a| app.docs.iter().position(|d| d.path.as_ref() == Some(&a))) { app.go(index) }
         app
     }
 
@@ -675,7 +683,13 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.check.is_some() { return } // a check never changes the person's settings
-        eframe::set_value(storage, "settings", &self.settings)
+        eframe::set_value(storage, "settings", &self.settings);
+        let session = Session {
+            folder: self.folder.as_ref().map(|f| f.path.clone()),
+            files: self.docs.iter().filter_map(|d| d.path.clone()).collect(),
+            active: self.docs.get(self.active).and_then(|d| d.path.clone()),
+        };
+        eframe::set_value(storage, "session", &session);
     }
 
     // Scroll places and cursors belong to one run; the window's own size is kept separately.
