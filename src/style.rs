@@ -50,9 +50,14 @@ pub enum Mark {
     Diagram { at: usize, code: usize, drawing: Rc<Drawing>, size: [f32; 2] },
     Table { head: Span, divider: Span, rows: Vec<Span>, label: Option<(usize, String)>, /// Where each sign goes, and the side it points to.
         align: Vec<(usize, f32)> },
-    /// A table too wide for the page, drawn as a grid: each row's cells, each cell's wrapped lines.
-    Grid { at: usize, cells: Vec<Vec<Vec<Line>>>, widths: Vec<usize>, sides: Vec<f32> },
+    /// A table too wide for the page, or with pictures, drawn as a grid: each row's cells, each cell's wrapped lines,
+    /// the pictures above each cell's text, and each row's height.
+    Grid { at: usize, cells: Vec<Vec<Vec<Line>>>, widths: Vec<usize>, sides: Vec<f32>, pictures: Vec<Vec<Vec<CellPicture>>>, heights: Vec<f32> },
 }
+
+/// A picture in a grid cell, placed from the cell's top left corner; `size` is `None` until it has loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellPicture { pub url: String, pub alt: String, pub at: [f32; 2], pub size: Option<[f32; 2]> }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seen {
@@ -139,17 +144,28 @@ pub const LINK: u8 = 4;
 /// One wrapped line of a grid cell, in pieces that each look one way.
 pub type Line = Vec<(String, u8)>;
 
-/// A cell's letters without Markdown symbols, each with how it looks.
-fn plain(cell: &str) -> Vec<(char, u8)> {
+/// A cell's letters without Markdown symbols, each with how it looks, and its pictures' addresses and descriptions.
+fn plain(cell: &str) -> (Vec<(char, u8)>, Vec<(String, String)>) {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let (mut out, mut look) = (vec![], 0u8);
+    let (mut out, mut look, mut pictures) = (vec![], 0u8, vec![]);
+    // Inside a picture, the text is its description, not part of the cell's words.
+    let mut alt: Option<String> = None;
     let add = |out: &mut Vec<(char, u8)>, t: &str, look: u8| for c in t.chars() {
         let space = c.is_whitespace();
         if space && out.last().is_none_or(|(l, _): &(char, u8)| *l == ' ') { continue }
         out.push((if space { ' ' } else { c }, look));
     };
     for event in Parser::new(cell) {
+        if let Some(words) = &mut alt {
+            match event {
+                Event::End(TagEnd::Image) => if let (Some((_, said)), Some(words)) = (pictures.last_mut(), alt.take()) { *said = words },
+                Event::Text(t) | Event::Code(t) => words.push_str(&t),
+                _ => {}
+            }
+            continue
+        }
         match event {
+            Event::Start(Tag::Image { dest_url, .. }) => { pictures.push((dest_url.to_string(), String::new())); alt = Some(String::new()) }
             Event::Text(t) => add(&mut out, &t, look),
             Event::Code(t) => add(&mut out, &t, look | CODE),
             Event::SoftBreak | Event::HardBreak | Event::InlineHtml(_) => add(&mut out, " ", look),
@@ -161,12 +177,13 @@ fn plain(cell: &str) -> Vec<(char, u8)> {
         }
     }
     while out.last().is_some_and(|(c, _)| *c == ' ') { out.pop(); }
-    out
+    (out, pictures)
 }
 
 /// Column widths in letters: narrow columns keep their width, wide ones share what is left.
-fn column_widths(cells: &[Vec<Vec<(char, u8)>>], columns: usize, letters: usize) -> Vec<usize> {
-    let natural: Vec<usize> = (0..columns).map(|i| cells.iter().filter_map(|r| r.get(i)).map(Vec::len).max().unwrap_or(0).max(1)).collect();
+/// `cells` holds how many letters each cell would like.
+fn column_widths(cells: &[Vec<usize>], columns: usize, letters: usize) -> Vec<usize> {
+    let natural: Vec<usize> = (0..columns).map(|i| cells.iter().filter_map(|r| r.get(i)).copied().max().unwrap_or(0).max(1)).collect();
     let mut room = letters.saturating_sub(GRID_GAP * columns.saturating_sub(1));
     let mut widths = natural.clone();
     let mut left: Vec<usize> = (0..columns).collect();
@@ -516,7 +533,9 @@ impl Styler<'_> {
         let scale = if fit < 1.0 && fit >= 0.85 { fit } else { 1.0 };
         if scale < 1.0 { self.out.ops.push((span.clone(), Op::Size(scale))) }
         let wide = self.letter * scale;
-        if widest * scale > view.width && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows); return }
+        // Pictures can only show in a grid.
+        let pictures = s.images && rows.iter().any(|r| r.cells.iter().any(|c| text[c.clone()].contains("![")));
+        if (widest * scale > view.width || pictures) && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows); return }
         let wrapped = widest * scale > view.width;
         if wrapped && let Some(head) = rows.first() { self.wrap_columns(&lines, &mut gaps, head, rows, wide) }
         self.out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n as f32 * wide)));
@@ -534,17 +553,44 @@ impl Styler<'_> {
         }
     }
 
-    /// Too wide to line up as text: hide it and draw a grid whose cells wrap inside their column.
+    /// Too wide to line up as text, or holding pictures: hide it and draw a grid whose cells wrap inside their column.
     fn grid(&mut self, span: &Span, align: &[Alignment], rows: &[Row]) {
         let (text, view, letter, base) = (self.text, self.view, self.letter, self.base);
-        let cells: Vec<Vec<Vec<(char, u8)>>> = rows.iter().map(|r| r.cells.iter().map(|c| plain(&text[c.clone()])).collect()).collect();
-        let widths = column_widths(&cells, align.len(), (view.width / letter) as usize);
-        let cells: Vec<Vec<Vec<Line>>> = cells.iter().map(|r| r.iter().zip(&widths).map(|(c, w)| wrap(c, *w)).collect()).collect();
-        let height = cells.iter().map(|r| r.iter().map(Vec::len).max().unwrap_or(1).max(1)).sum::<usize>() as f32 * base + base * 0.5;
+        let cells: Vec<Vec<(Vec<(char, u8)>, Vec<(String, String)>)>> = rows.iter().map(|r| r.cells.iter().map(|c| plain(&text[c.clone()])).collect()).collect();
+        let natural = |url: &str| (view.picture)(url).unwrap_or([letter * 14.0, base]);
+        let wanted: Vec<Vec<usize>> = cells.iter().map(|r| r.iter().map(|(letters, pictures)| {
+            let widest = pictures.iter().map(|(url, _)| natural(url)[0].min(view.width)).fold(0.0, f32::max);
+            letters.len().max((widest / letter).ceil() as usize)
+        }).collect()).collect();
+        let widths = column_widths(&wanted, align.len(), (view.width / letter) as usize);
+        let placed: Vec<Vec<(Vec<CellPicture>, f32)>> = cells.iter().map(|r| r.iter().zip(&widths).map(|((_, pictures), w)| self.place(pictures, *w as f32 * letter)).collect()).collect();
+        let cells: Vec<Vec<Vec<Line>>> = cells.iter().map(|r| r.iter().zip(&widths).map(|((letters, pictures), w)| {
+            // A cell with only pictures needs no empty line under them.
+            if letters.is_empty() && !pictures.is_empty() { vec![] } else { wrap(letters, *w) }
+        }).collect()).collect();
+        let heights: Vec<f32> = cells.iter().zip(&placed).map(|(r, p)| r.iter().zip(p).map(|(lines, (_, top))| top + lines.len() as f32 * base).fold(base, f32::max)).collect();
+        let height = heights.iter().sum::<f32>() + base * 0.5;
         let lines = line_at(text, span.start).start..line_at(text, span.end).end;
         self.out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(height))]);
         let sides = align.iter().map(|a| match a { Alignment::Center => 0.5, Alignment::Right => 1.0, _ => 0.0 }).collect();
-        self.out.marks.push(Mark::Grid { at: span.start, cells, widths, sides });
+        let pictures = placed.into_iter().map(|r| r.into_iter().map(|(p, _)| p).collect()).collect();
+        self.out.marks.push(Mark::Grid { at: span.start, cells, widths, sides, pictures, heights });
+    }
+
+    /// Lays a cell's pictures out left to right inside `room`, each no wider than the column. Gives them and the height they take.
+    fn place(&self, pictures: &[(String, String)], room: f32) -> (Vec<CellPicture>, f32) {
+        const GAP: f32 = 4.0;
+        let (mut out, mut x, mut y, mut tallest) = (vec![], 0.0, 0.0, 0.0_f32);
+        for (url, alt) in pictures {
+            let known = (self.view.picture)(url);
+            let [w, h] = known.unwrap_or([self.letter * 14.0, self.base]);
+            let shown = [w.min(room), h * w.min(room) / w.max(1.0)];
+            if x > 0.0 && x + shown[0] > room { (x, y, tallest) = (0.0, y + tallest + GAP, 0.0) }
+            out.push(CellPicture { url: url.clone(), alt: alt.clone(), at: [x, y], size: known.map(|_| shown) });
+            (x, tallest) = (x + shown[0] + GAP, tallest.max(shown[1]));
+        }
+        let top = if out.is_empty() { 0.0 } else { y + tallest + GAP };
+        (out, top)
     }
 
     /// The lined-up columns that fit stay lined up; a row wraps under the first column that doesn't fit.

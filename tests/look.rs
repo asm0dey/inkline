@@ -177,3 +177,16 @@ fn wide_tables_become_a_grid_with_cells_wrapped_in_their_column() {
         assert!(styled.ops.iter().any(|(span, op)| *op == Op::Hide && span.contains(&text.find("word").unwrap())));
     });
 }
+
+#[test]
+fn tables_with_pictures_become_a_grid_that_shows_them() {
+    let text = "| Shot | Note |\n|---|---|\n| ![The landing page](img/landing.png) | b |\n\nend\n";
+    with(text, text.len(), &Settings::default(), &BTreeSet::new(), |styled, _| {
+        let Some(Mark::Grid { cells, pictures, heights, .. }) = styled.marks.iter().find(|m| matches!(m, Mark::Grid { .. })) else { panic!("no grid") };
+        let shot = &pictures[1][0];
+        assert_eq!((shot.len(), shot[0].url.as_str(), shot[0].alt.as_str(), shot[0].size), (1, "img/landing.png", "The landing page", None));
+        // The description is the picture's, not words in the cell.
+        assert!(cells[1][0].is_empty());
+        assert_eq!(heights.len(), 2);
+    });
+}

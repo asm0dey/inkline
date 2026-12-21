@@ -11,7 +11,7 @@ use crate::{
     format::toggle_task,
     markdown::{CalloutKind, Element, Kind, Span, line_at, parse},
     settings::Settings,
-    style::{BOLD, CODE, GRID_GAP, LETTER, LINK, LINE, Line, Mark, Styled, View, callout_body, callout_name, job, style},
+    style::{BOLD, CODE, CellPicture, GRID_GAP, LETTER, LINK, LINE, Mark, Styled, View, callout_body, callout_name, job, style},
     theme::{Palette, writing},
 };
 
@@ -349,7 +349,7 @@ impl Canvas<'_> {
                 }
             }
             Mark::Diagram { code, drawing, size, .. } => self.diagram(ui, id, band, drawing, *size).then_some(Action::Go((*code).min(self.text.len()))),
-            Mark::Grid { at, cells, widths, sides } => self.grid(ui, id, band, cells, widths, sides).then_some(Action::Go(*at)),
+            Mark::Grid { at, .. } => self.grid(ui, id, band, mark, pictures).then_some(Action::Go(*at)),
             Mark::Table { divider, rows, label, align, .. } => { self.table(painter, &span, divider, rows, label.as_ref(), align); None }
         }
     }
@@ -443,8 +443,9 @@ impl Canvas<'_> {
         response.clicked()
     }
 
-    /// A table too wide for the page, drawn as a grid with rules between its rows. True when clicked.
-    fn grid(&self, ui: &Ui, id: Id, band: Rect, cells: &[Vec<Vec<Line>>], widths: &[usize], sides: &[f32]) -> bool {
+    /// A table too wide for the page, or with pictures, drawn as a grid with rules between its rows. True when clicked.
+    fn grid(&self, ui: &Ui, id: Id, band: Rect, mark: &Mark, loaded: &BTreeMap<String, Picture>) -> bool {
+        let Mark::Grid { cells, widths, sides, pictures, heights, .. } = mark else { return false };
         let (p, size, painter) = (self.setup.palette, self.setup.size, ui.painter());
         let letter = size * LETTER;
         let line = (size * LINE).round();
@@ -452,24 +453,43 @@ impl Canvas<'_> {
         let starts: Vec<f32> = widths.iter().scan(0, |x, w| { let at = *x; *x += w + GRID_GAP; Some(left + at as f32 * letter) }).collect();
         let right = starts.last().zip(widths.last()).map_or(left, |(x, w)| x + *w as f32 * letter);
         let mut y = band.top() + line * 0.25;
+        let mut clicked = false;
         for (index, row) in cells.iter().enumerate() {
             for (column, cell) in row.iter().enumerate().take(widths.len()) {
+                let placed = pictures.get(index).and_then(|r| r.get(column)).map_or(&[][..], Vec::as_slice);
+                let top = self.cell_pictures(ui, id.with((index, column)), pos2(starts[column], y), placed, loaded, &mut clicked);
                 for (k, pieces) in cell.iter().enumerate() {
                     let mut job = LayoutJob::default();
                     for (words, look) in pieces { job.append(words, 0.0, cell_format(size, p, index == 0, *look)); }
                     let used = pieces.iter().map(|(w, _)| w.chars().count()).sum::<usize>().min(widths[column]);
                     let x = starts[column] + (widths[column] - used) as f32 * letter * sides.get(column).copied().unwrap_or(0.0);
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    painter.galley(pos2(x, y + k as f32 * line + (line - galley.size().y) / 2.0), galley, p.ink);
+                    painter.galley(pos2(x, y + top + k as f32 * line + (line - galley.size().y) / 2.0), galley, p.ink);
                 }
             }
-            y += row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32 * line;
+            y += heights.get(index).copied().unwrap_or(line);
             let heavy = index == 0 || index + 1 == cells.len();
             painter.hline(left..=right, y, Stroke::new(if heavy { 2.0 } else { 1.0 }, if heavy { p.soft } else { p.line }));
         }
         let response = ui.interact(Rect::from_min_max(pos2(left, band.top()), pos2(right, y)), id, Sense::click()).on_hover_cursor(CursorIcon::Text);
         response.widget_info(|| WidgetInfo::labeled(Role::Table, true, "Table"));
-        response.clicked()
+        response.clicked() || clicked
+    }
+
+    /// The pictures of one grid cell whose top left corner is `corner`. Gives how far down the cell's text starts.
+    fn cell_pictures(&self, ui: &Ui, id: Id, corner: Pos2, placed: &[CellPicture], loaded: &BTreeMap<String, Picture>, clicked: &mut bool) -> f32 {
+        let mut bottom = 0.0_f32;
+        for (n, picture) in placed.iter().enumerate() {
+            let [x, y] = picture.at;
+            let height = picture.size.map_or(self.setup.size * LINE, |[_, h]| h);
+            let left_middle = corner + vec2(x, y + height / 2.0);
+            match (loaded.get(&picture.url), picture.size) {
+                (Some(Picture::Ready(texture)), Some(shown)) => *clicked |= self.picture(ui, id.with(n), left_middle, texture, Vec2::from(shown), &picture.alt),
+                (other, _) => self.no_picture(ui.painter(), left_middle, matches!(other, Some(Picture::Loading))),
+            }
+            bottom = bottom.max(y + height + 4.0);
+        }
+        bottom
     }
 
     /// The rules, caption and alignment signs drawn around a Markdown table spanning `span`.
@@ -523,10 +543,12 @@ fn rows(galley: &Galley, text: &str) -> Vec<Row> {
     let mut starts = true;
     galley.rows.iter().map(|row| {
         let start = at;
-        for c in text[start..].chars().take(row.glyphs.len()) { at += c.len_utf8() }
+        let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        // Shaped text (Hebrew marks, ligatures) can hold more or fewer glyphs than characters, so stay inside the line.
+        at = text[start..end].char_indices().nth(row.glyphs.len()).map_or(end, |(i, _)| start + i);
         let number = starts.then(|| { line += 1; line });
         starts = row.ends_with_newline;
-        if starts { at = (at + 1).min(text.len()) }
+        if starts { at = (end + 1).min(text.len()) }
         Row { start, line: number }
     }).collect()
 }
@@ -560,7 +582,24 @@ fn load(ctx: &egui::Context, url: &str, setup: &Setup) -> Picture {
         let Some(path) = setup.folder.as_ref().map(|f| f.join(&path)).filter(|p| p.is_file()) else { return Picture::Missing };
         format!("file://{}", path.display())
     };
-    match egui::Image::from_uri(uri).load_for_size(ctx, Vec2::splat(600.0)) {
+    match egui::Image::from_uri(uri.as_str()).load_for_size(ctx, Vec2::splat(600.0)) {
+        Ok(TexturePoll::Ready { texture }) => Picture::Ready(texture),
+        Ok(TexturePoll::Pending { .. }) => Picture::Loading,
+        Err(_) if url.starts_with("http") => svg_by_content(ctx, &uri),
+        Err(_) => Picture::Missing,
+    }
+}
+
+/// Badges such as `img.shields.io/badge/...` are SVG without `.svg` in their address, which egui's SVG loader needs:
+/// the fetched bytes are handed to it again under a name that ends in `.svg`.
+fn svg_by_content(ctx: &egui::Context, uri: &str) -> Picture {
+    let Ok(egui::load::BytesPoll::Ready { bytes, mime, .. }) = ctx.try_load_bytes(uri) else { return Picture::Missing };
+    let start = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).trim_start().to_lowercase();
+    let svg = mime.is_some_and(|m| m.contains("svg")) || start.starts_with("<svg") || (start.starts_with("<?xml") && start.contains("<svg"));
+    if !svg { return Picture::Missing }
+    let named = format!("bytes://{}.svg", uri.replace(['#', '?'], "_"));
+    if ctx.try_load_bytes(&named).is_err() { ctx.include_bytes(named.clone(), bytes) }
+    match egui::Image::from_uri(named).load_for_size(ctx, Vec2::splat(600.0)) {
         Ok(TexturePoll::Ready { texture }) => Picture::Ready(texture),
         Ok(TexturePoll::Pending { .. }) => Picture::Loading,
         Err(_) => Picture::Missing,
@@ -588,7 +627,8 @@ pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).ma
 
 #[cfg(test)]
 mod tests {
-    use super::shifted;
+    use super::{rows, shifted};
+    use eframe::egui;
 
     #[test]
     fn positions_follow_edits() {
@@ -596,5 +636,18 @@ mod tests {
         assert_eq!(shifted("a\n> x", "\n> x", 2), 1);
         assert_eq!(shifted("> x\na", "> x\nabc", 0), 0);
         assert_eq!(shifted("aXXb", "ab", 2), 1);
+    }
+
+    #[test]
+    fn rows_start_on_characters_in_hebrew() {
+        let text = "שָׁלוֹם עוֹלָם, זֶהוּ טֶקְסְט אָרֹךְ מְאֹד שֶׁצָּרִיךְ לְהִשָּׁבֵר לְכַמָּה שׁוּרוֹת\nמִי\n\nאֵין עוֹד מִלְּבַדּוֹ ‏ﬠﬡ יִשְׂרָאֵל\nend";
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.fonts_mut(|f| f.layout(text.to_string(), egui::FontId::proportional(14.0), egui::Color32::BLACK, 80.0));
+            let starts: Vec<usize> = rows(&galley, text).iter().map(|r| r.start).collect();
+            assert!(starts.iter().all(|s| text.is_char_boundary(*s)), "{starts:?}");
+            for line in [text.find("מִי").unwrap(), text.find("אֵין").unwrap(), text.find("end").unwrap()] { assert!(starts.contains(&line), "{line} not in {starts:?}") }
+        });
+        output.textures_delta.clear();
     }
 }

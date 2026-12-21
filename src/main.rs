@@ -107,12 +107,27 @@ struct App {
     painted: Option<Palette>,
     title: String,
     focus: bool,
+    /// When open files were last compared with the disk, in seconds since start.
+    watched: f64,
     /// The font last handed to egui, so a new choice in Settings is installed once.
     font: Option<Option<String>>,
+    /// Set by `--screenshot` or `--self-test`: Craft Anything's checks of a build.
+    check: Option<Check>,
+}
+
+/// What was open when the program last closed: the folder, the files with a place on disk, and the one in front.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Session { folder: Option<PathBuf>, files: Vec<PathBuf>, active: Option<PathBuf> }
+
+#[derive(Default)]
+struct Check { screenshot: Option<PathBuf>, self_test: Option<PathBuf>, frame: u32, start: usize, steps: Vec<serde_json::Value> }
+
+impl Check {
+    fn step(&mut self, step: &str, passed: bool, detail: String) { self.steps.push(serde_json::json!({ "step": step, "passed": passed, "detail": detail })) }
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>, check: Option<Check>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Ctrl and plus change the size of the text, which this program does itself.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -121,13 +136,18 @@ impl App {
         let font = Some(settings.font.clone());
         let mut app = Self {
             settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, untitled: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
-            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, font,
+            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
-        for path in std::env::args_os().skip(1).map(PathBuf::from) {
+        // Started with nothing named, it opens what was open last time; checks always start the same way.
+        let last: Option<Session> = (files.is_empty() && check.is_none()).then(|| cc.storage.and_then(|s| eframe::get_value(s, "session"))).flatten();
+        app.check = check;
+        let files = match &last { Some(last) => last.folder.iter().chain(&last.files).filter(|p| p.exists()).cloned().collect(), None => files };
+        for path in files {
             let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() { app.open_folder(path) } else { app.open(&cc.egui_ctx, &path) }
         }
+        if let Some(index) = last.and_then(|l| l.active).and_then(|a| app.docs.iter().position(|d| d.path.as_ref() == Some(&a))) { app.go(index) }
         app
     }
 
@@ -173,6 +193,31 @@ impl App {
             let Some(path) = &doc.path else { continue };
             let now = files::modified(path);
             if now.is_some() && now != doc.modified && !doc.dirty() { reload(doc); }
+        }
+    }
+
+    /// Notices files that other programs change while they are open here: takes the new text in,
+    /// or asks which version wins when this copy has unsaved changes too.
+    fn watch(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        ctx.request_repaint_after_secs(1.0);
+        if now - self.watched < 1.0 { return }
+        self.watched = now;
+        for doc in &mut self.docs {
+            let Some(path) = &doc.path else { continue };
+            let on_disk = files::modified(path);
+            if on_disk.is_none() || on_disk == doc.modified { continue }
+            if !doc.dirty() { reload(doc); }
+            else if self.ask.is_none() { self.ask = Some(Ask::Changed(doc.id, Then::Stay)) }
+        }
+    }
+
+    /// Saves every changed file that has a place on disk, as the window loses focus.
+    fn autosave(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        let changed: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some() && d.dirty()).map(|d| d.id).collect();
+        for id in changed {
+            if self.ask.is_some() { break }
+            self.save(ctx, frame, id, false, Then::Stay);
         }
     }
 
@@ -264,13 +309,16 @@ impl App {
     // ---------- Commands ----------
 
     fn run(&mut self, ctx: &Context, frame: &eframe::Frame, command: Command) {
+        // New runs first: closing the last document calls it with no docs left to index.
+        if matches!(command, Command::New) {
+            self.untitled += 1;
+            let name = if self.untitled == 1 { "Untitled.md".into() } else { format!("Untitled {}.md", self.untitled) };
+            self.add(&name, None, String::new(), Encoding::default());
+            return;
+        }
         let doc = &mut self.docs[self.active];
         match command {
-            Command::New => {
-                self.untitled += 1;
-                let name = if self.untitled == 1 { "Untitled.md".into() } else { format!("Untitled {}.md", self.untitled) };
-                self.add(&name, None, String::new(), Encoding::default());
-            }
+            Command::New => unreachable!(),
             Command::Open => self.dialog(ctx, frame, |d| {
                 let answer = d.add_filter("Markdown and text", &files::TEXT_TYPES).add_filter("All files", &["*"]).pick_files();
                 Box::pin(async move { answer.await.map(|f| Reply::Open(f.iter().map(|f| f.path().into()).collect())) })
@@ -425,7 +473,7 @@ impl App {
         let name = self.docs[index].name.clone();
         let (title, detail, answers) = match ask {
             Ask::Unsaved(..) => (format!("Save changes to {name}?"), "If you don't save, your changes are lost.", ["Save", "Don't save"]),
-            Ask::Changed(..) => (format!("{name} changed outside {APP}"), "Another program saved this file after you opened it.", ["Keep my version", "Use the other version"]),
+            Ask::Changed(..) => (format!("{name} changed on disk"), "Another program changed this file while it has unsaved changes here.", ["Overwrite it with mine", "Load the changes from disk"]),
         };
         let (unsaved, page) = (matches!(ask, Ask::Unsaved(..)), self.docs[self.active].page.id);
         let mut answer = None;
@@ -436,7 +484,8 @@ impl App {
             ui.add_space(12.0);
             answer = ui.horizontal(|ui| answer_buttons(ui, p, answers, unsaved, page)).inner;
         });
-        let Some(answer) = answer.or(modal.should_close().then_some(2)) else { return };
+        // Which version wins can't be left unanswered: that question only closes through its buttons.
+        let Some(answer) = answer.or((modal.should_close() && unsaved).then_some(2)) else { return };
         self.ask = None;
         self.focus = true;
         match (ask, answer) {
@@ -571,15 +620,19 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let p = Palette::pick(&self.settings.look, ctx.system_theme() == Some(egui::Theme::Dark), &self.themes);
         if self.painted != Some(p) { p.apply(&ctx); self.painted = Some(p) }
+        self.run_check(&ctx);
         if self.font.as_ref() != Some(&self.settings.font) { install_fonts(&ctx, self.settings.font.as_deref()); self.font = Some(self.settings.font.clone()) }
 
         self.answered(&ctx, frame);
-        let (focused, dropped, closing) = ctx.input(|i| (
+        let (focused, left, dropped, closing) = ctx.input(|i| (
             i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))),
+            i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))),
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
             i.viewport().close_requested(),
         ));
         if focused { self.refresh() }
+        if left { self.autosave(&ctx, frame) }
+        self.watch(&ctx);
         for path in dropped { if path.is_dir() { self.open_folder(path) } else { self.open(&ctx, &path) } }
         if closing && !self.quitting && self.docs.iter().any(Doc::dirty) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -613,7 +666,31 @@ impl eframe::App for App {
         self.retitle(&ctx);
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) { eframe::set_value(storage, "settings", &self.settings) }
+    fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
+        let Some(check) = &self.check else { return };
+        // The check window never takes focus, so it is told it has it, and gets the scripted keys.
+        raw.focused = true;
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        if check.self_test.is_some() {
+            match check.frame {
+                12..=14 => raw.events.push(key(Key::ArrowDown)),
+                24 => raw.events.push(egui::Event::Text("Typed by the self-test. ".into())),
+                50 => raw.events.push(egui::Event::WindowFocused(false)),
+                _ => {}
+            }
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.check.is_some() { return } // a check never changes the person's settings
+        eframe::set_value(storage, "settings", &self.settings);
+        let session = Session {
+            folder: self.folder.as_ref().map(|f| f.path.clone()),
+            files: self.docs.iter().filter_map(|d| d.path.clone()).collect(),
+            active: self.docs.get(self.active).and_then(|d| d.path.clone()),
+        };
+        eframe::set_value(storage, "session", &session);
+    }
 
     // Scroll places and cursors belong to one run; the window's own size is kept separately.
     fn persist_egui_memory(&self) -> bool { false }
@@ -727,6 +804,96 @@ fn matches(text: &str, words: &str) -> Vec<Span> {
     text.match_indices(&words).map(|(at, found)| at..at + found.len()).collect()
 }
 
+impl App {
+    /// Drives `--screenshot` and `--self-test`, one step per frame, then leaves.
+    fn run_check(&mut self, ctx: &Context) {
+        let Some(check) = &mut self.check else { return };
+        ctx.request_repaint();
+        check.frame += 1;
+        if check.self_test.is_some() && (45..=53).contains(&check.frame) {
+            let frame = check.frame;
+            if let Some((step, passed, detail)) = self.check_files(ctx, frame) && let Some(check) = &mut self.check { check.step(step, passed, detail) }
+            return;
+        }
+        let page = &self.docs[self.active].page;
+        if check.self_test.is_some() {
+            match check.frame {
+                10 => check.start = page.cursor,
+                22 => { let (from, to) = (check.start, page.cursor); check.step("move", to > from, format!("three presses of the down arrow moved the cursor from byte {from} to {to}")) }
+                23 => check.start = page.text.len(),
+                34 => {
+                    let grew = page.text.len() > check.start && page.text.contains("Typed by the self-test.");
+                    check.step("act", grew, format!("typing changed the document from {} to {} bytes", check.start, page.text.len()));
+                    match theme::system_fonts().first() {
+                        Some(name) => self.settings.font = Some(name.clone()),
+                        None => check.step("font", false, "this computer lists no fonts".into()),
+                    }
+                }
+                44 => if let Some(name) = self.settings.font.clone() {
+                    let used = ctx.fonts(|f| f.definitions().families.get(&theme::writing(false, false)).and_then(|v| v.first().cloned()));
+                    check.step("font", used.as_deref() == Some("chosen-mono"), format!("chose {name} in Settings; the page now writes with {}", used.unwrap_or_default()));
+                },
+                55 => {
+                    let hud = !self.title.is_empty() && !self.docs.is_empty();
+                    check.step("hud", hud, format!("window title \"{}\", {} document tab(s), status line with line and words drawn", self.title, self.docs.len()));
+                    let out = serde_json::json!({ "version": 1, "steps": check.steps });
+                    let path = check.self_test.clone().unwrap_or_default();
+                    if let Err(e) = fs::write(&path, serde_json::to_string_pretty(&out).unwrap_or_default()) { eprintln!("couldn't write {}: {e}", path.display()); std::process::exit(1) }
+                    std::process::exit(0);
+                }
+                _ => {}
+            }
+        } else if check.frame == 120 && let Some(path) = check.screenshot.clone() {
+            ctx.request_screenshot(move |image| {
+                let [w, h] = image.resolution();
+                let pixels: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+                let saved = image::RgbaImage::from_raw(w as u32, h as u32, pixels).map(|i| i.save(&path));
+                if !matches!(saved, Some(Ok(()))) { eprintln!("couldn't save {}", path.display()); std::process::exit(1) }
+                std::process::exit(0);
+            });
+        }
+    }
+}
+
+impl App {
+    /// Self-test of a file another program changes: a clean copy takes the change in, a changed copy asks which version wins.
+    fn check_files(&mut self, ctx: &Context, frame: u32) -> Option<(&'static str, bool, String)> {
+        let path = std::env::temp_dir().join(format!("inkline-self-test-{}.md", std::process::id()));
+        // Later modification times, so that the change shows even on file systems that count whole seconds.
+        let rewrite = |text: &str, ahead: u64| fs::write(&path, text).and_then(|()| fs::File::options().write(true).open(&path)?.set_modified(SystemTime::now() + std::time::Duration::from_secs(ahead)));
+        match frame {
+            45 => { fs::write(&path, "one\n").ok()?; self.open(ctx, &path); None }
+            46 => { rewrite("two\n", 2).ok()?; self.watched = f64::NEG_INFINITY; None }
+            47 => {
+                let reloaded = self.docs[self.active].page.text == "two\n";
+                if let Some(check) = &mut self.check { check.start = usize::from(reloaded) }
+                self.docs[self.active].page.replace("mine\n".into());
+                rewrite("three\n", 4).ok()?;
+                self.watched = f64::NEG_INFINITY;
+                None
+            }
+            49 => {
+                let reloaded = self.check.as_ref().is_some_and(|c| c.start == 1);
+                let asked = matches!(self.ask, Some(Ask::Changed(..)));
+                // Next, leaving the window saves the changes: the conflict is settled as if the file were in step.
+                self.ask = None;
+                let doc = &mut self.docs[self.active];
+                doc.modified = files::modified(&path);
+                doc.page.replace("autosaved\n".into());
+                Some(("files", reloaded && asked, format!("a file changed on disk was {}reloaded; with unsaved changes here, the question which version wins was {}shown", if reloaded { "" } else { "not " }, if asked { "" } else { "not " })))
+            }
+            53 => {
+                let on_disk = fs::read_to_string(&path).unwrap_or_default();
+                let _ = fs::remove_file(&path);
+                let doc = &mut self.docs[self.active];
+                (doc.path, doc.saved) = (None, doc.page.text.clone());
+                Some(("autosave", on_disk == "autosaved\n", format!("after the window lost focus the file on disk holds {on_disk:?}")))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
 fn tree(ui: &mut Ui, dir: &Path, files: &[PathBuf], here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>) {
     let mut folders: std::collections::BTreeMap<String, (PathBuf, Vec<PathBuf>)> = Default::default();
@@ -791,8 +958,39 @@ fn plain(path: PathBuf) -> PathBuf {
     path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC")).map(PathBuf::from).unwrap_or(path)
 }
 
+/// Started from a terminal, the program goes on in a process of its own, so the terminal is free at once and can be
+/// closed. What it would print, such as the reason for a crash, goes to `inkline.log` beside its settings.
+#[cfg(unix)]
+fn detach() {
+    use std::{io::IsTerminal, os::unix::process::CommandExt, process::{Command, Stdio}};
+    if !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal()) { return }
+    let Ok(me) = std::env::current_exe() else { return };
+    let log = eframe::storage_dir("inkline").and_then(|dir| { fs::create_dir_all(&dir).ok()?; fs::File::create(dir.join("inkline.log")).ok() });
+    // A process group of its own: the terminal's Ctrl+C and hang-up reach only the group in front.
+    let started = Command::new(me).args(std::env::args_os().skip(1)).stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(log.map_or_else(Stdio::null, Stdio::from)).process_group(0).spawn();
+    // Without a new process this one stays, still tied to the terminal.
+    if started.is_ok() { std::process::exit(0) }
+}
+
 fn main() -> eframe::Result {
+    let (mut files, mut check) = (vec![], Check::default());
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--screenshot") => check.screenshot = args.next().map(PathBuf::from),
+            Some("--self-test") => check.self_test = args.next().map(PathBuf::from),
+            _ => files.push(PathBuf::from(arg)),
+        }
+    }
+    let check = (check.screenshot.is_some() || check.self_test.is_some()).then_some(check);
+    #[cfg(unix)]
+    if check.is_none() { detach() }
     let mut viewport = egui::ViewportBuilder::default().with_app_id("inkline").with_inner_size([1180.0, 800.0]).with_min_inner_size([520.0, 360.0]).with_drag_and_drop(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) { viewport = viewport.with_icon(icon) }
-    eframe::run_native(APP, eframe::NativeOptions { viewport, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    if check.is_some() {
+        viewport = viewport.with_active(false);
+        #[cfg(windows)] { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom) }
+    }
+    eframe::run_native(APP, eframe::NativeOptions { viewport, run_and_return: false, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc, files, check)))))
 }
