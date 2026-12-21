@@ -958,6 +958,21 @@ fn plain(path: PathBuf) -> PathBuf {
     path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC")).map(PathBuf::from).unwrap_or(path)
 }
 
+/// Started from a terminal, the program goes on in a process of its own, so the terminal is free at once and can be
+/// closed. What it would print, such as the reason for a crash, goes to `inkline.log` beside its settings.
+#[cfg(unix)]
+fn detach() {
+    use std::{io::IsTerminal, os::unix::process::CommandExt, process::{Command, Stdio}};
+    if !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal()) { return }
+    let Ok(me) = std::env::current_exe() else { return };
+    let log = eframe::storage_dir("inkline").and_then(|dir| { fs::create_dir_all(&dir).ok()?; fs::File::create(dir.join("inkline.log")).ok() });
+    // A process group of its own: the terminal's Ctrl+C and hang-up reach only the group in front.
+    let started = Command::new(me).args(std::env::args_os().skip(1)).stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(log.map_or_else(Stdio::null, Stdio::from)).process_group(0).spawn();
+    // Without a new process this one stays, still tied to the terminal.
+    if started.is_ok() { std::process::exit(0) }
+}
+
 fn main() -> eframe::Result {
     let (mut files, mut check) = (vec![], Check::default());
     let mut args = std::env::args_os().skip(1);
@@ -969,6 +984,8 @@ fn main() -> eframe::Result {
         }
     }
     let check = (check.screenshot.is_some() || check.self_test.is_some()).then_some(check);
+    #[cfg(unix)]
+    if check.is_none() { detach() }
     let mut viewport = egui::ViewportBuilder::default().with_app_id("inkline").with_inner_size([1180.0, 800.0]).with_min_inner_size([520.0, 360.0]).with_drag_and_drop(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) { viewport = viewport.with_icon(icon) }
     if check.is_some() {
