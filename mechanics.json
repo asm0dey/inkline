@@ -1,0 +1,13 @@
+{"version": 1, "values": [
+ {"name": "font choice", "group": "look", "value": "any installed font family", "source": "extension.js: no fontFamily set; page uses VS Code editor.fontFamily"},
+ {"name": "default font", "group": "look", "value": "IBM Plex Mono", "source": "inkline src/theme.rs install_fonts"},
+ {"name": "h1 size", "group": "look", "value": 1.5, "unit": "em", "source": "extension.js @1808974"},
+ {"name": "h2 size", "group": "look", "value": 1.35, "unit": "em", "source": "extension.js @1808974"},
+ {"name": "h3 size", "group": "look", "value": 1.2, "unit": "em", "source": "extension.js @1808974"},
+ {"name": "h4 size", "group": "look", "value": 1.1, "unit": "em", "source": "extension.js @1808974"},
+ {"name": "h6 opacity", "group": "look", "value": 0.85, "source": "extension.js @1809385"},
+ {"name": "presentation text size", "group": "look", "value": 26, "unit": "px", "source": "extension.js @1849824: fontSize 18 x zoom 1.2^2"},
+ {"name": "text size", "group": "look", "value": 16, "unit": "px", "source": "inkline src/settings.rs"},
+ {"name": "faint symbol opacity", "group": "look", "value": 0.3, "source": "package.json calliope.ghostOpacity"},
+ {"name": "diagram font", "group": "look", "value": "IBM Plex Mono (original: Inter from Google Fonts)", "estimated": true}
+]}
