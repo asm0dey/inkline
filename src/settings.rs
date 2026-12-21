@@ -15,6 +15,8 @@ pub enum DiagramStyle { Auto, Picture, Text }
 pub struct Settings {
     pub look: Look,
     pub font_size: f32,
+    /// An installed font for the page; `None` is the built-in IBM Plex Mono.
+    pub font: Option<String>,
     pub enabled: bool,
     pub ghost_opacity: f32,
     pub headings: bool,
@@ -39,7 +41,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            look: Look::System, font_size: 16.0, enabled: true, ghost_opacity: 0.3,
+            look: Look::System, font_size: 16.0, font: None, enabled: true, ghost_opacity: 0.3,
             headings: true, emphasis: true, links: true, tasks: true, lists: true, quotes: true, italic_quotes: true,
             callouts: true, inline_code: true, code_blocks: true, copy_button: true, rules: true, metadata: true,
             tables: true, images: true, diagrams: true,

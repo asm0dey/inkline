@@ -34,6 +34,7 @@ changes when you change it.
 - Files keep their line endings. If another program changed a file, Inkline asks before saving over it.
 - Presentation mode: large text and nothing else.
 - Light, dark and Calliope Paper colours, or any VS Code colour theme.
+- Any font on your computer for the page, chosen in Settings.
 
 ## Install
 
