@@ -188,18 +188,52 @@ pub fn writing(bold: bool, italic: bool) -> FontFamily {
 
 pub const REGULAR: &[u8] = include_bytes!("../assets/IBMPlexMono-Regular.ttf");
 
-pub fn install_fonts(ctx: &egui::Context) {
+/// This computer's fonts, read the first time a font is listed or chosen.
+static SYSTEM: std::sync::LazyLock<fontdb::Database> = std::sync::LazyLock::new(|| { let mut db = fontdb::Database::new(); db.load_system_fonts(); db });
+
+/// Every installed font family, like VS Code's editor.fontFamily, which Calliope's page uses.
+pub fn system_fonts() -> &'static [String] {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let mut names: Vec<String> = SYSTEM.faces().filter_map(|f| f.families.first().map(|(n, _)| n.clone())).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup();
+        names
+    });
+    &NAMES
+}
+
+/// The bytes of `family` in one of its styles, if this computer has it.
+fn system_face(family: &str, bold: bool, italic: bool) -> Option<FontData> {
+    let query = fontdb::Query {
+        families: &[fontdb::Family::Name(family)],
+        weight: if bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
+        style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
+        ..Default::default()
+    };
+    let id = SYSTEM.query(&query)?;
+    SYSTEM.with_face_data(id, |bytes, index| { let mut data = FontData::from_owned(bytes.to_vec()); data.index = index; data })
+}
+
+/// Sets up the fonts; `writing` is an installed font for the page, or `None` for the built-in IBM Plex Mono.
+pub fn install_fonts(ctx: &egui::Context, writing_font: Option<&str>) {
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
-    for (family, name, bytes) in [
-        (FontFamily::Proportional, "sans", &include_bytes!("../assets/IBMPlexSans.ttf")[..]),
-        (writing(false, false), "mono", REGULAR),
-        (writing(true, false), "mono-bold", include_bytes!("../assets/IBMPlexMono-SemiBold.ttf")),
-        (writing(false, true), "mono-italic", include_bytes!("../assets/IBMPlexMono-Italic.ttf")),
-        (writing(true, true), "mono-bold-italic", include_bytes!("../assets/IBMPlexMono-SemiBoldItalic.ttf")),
+    for (family, name, bytes, bold, italic) in [
+        (FontFamily::Proportional, "sans", &include_bytes!("../assets/IBMPlexSans.ttf")[..], false, false),
+        (writing(false, false), "mono", REGULAR, false, false),
+        (writing(true, false), "mono-bold", include_bytes!("../assets/IBMPlexMono-SemiBold.ttf"), true, false),
+        (writing(false, true), "mono-italic", include_bytes!("../assets/IBMPlexMono-Italic.ttf"), false, true),
+        (writing(true, true), "mono-bold-italic", include_bytes!("../assets/IBMPlexMono-SemiBoldItalic.ttf"), true, true),
     ] {
+        let mine = writing_font.filter(|_| family != FontFamily::Proportional).and_then(|f| system_face(f, bold, italic));
+        let mut names = vec![name.to_string()];
+        if let Some(data) = mine {
+            // The chosen font first; the built-in one still covers letters it lacks.
+            fonts.font_data.insert(format!("chosen-{name}"), data.into());
+            names.insert(0, format!("chosen-{name}"));
+        }
         fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
-        fonts.families.insert(family, std::iter::once(name.to_string()).chain(fallback.clone()).collect());
+        fonts.families.insert(family, names.into_iter().chain(fallback.clone()).collect());
     }
     ctx.set_fonts(fonts);
 }

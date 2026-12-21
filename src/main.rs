@@ -107,18 +107,21 @@ struct App {
     painted: Option<Palette>,
     title: String,
     focus: bool,
+    /// The font last handed to egui, so a new choice in Settings is installed once.
+    font: Option<Option<String>>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
-        install_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Ctrl and plus change the size of the text, which this program does itself.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
+        install_fonts(&cc.egui_ctx, settings.font.as_deref());
+        let font = Some(settings.font.clone());
         let mut app = Self {
             settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, untitled: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
-            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true,
+            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, font,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
         for path in std::env::args_os().skip(1).map(PathBuf::from) {
@@ -388,15 +391,7 @@ impl App {
             let here = self.docs[self.active].path.as_deref();
             ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
                 if folder.files.is_empty() { ui.label(RichText::new("No Markdown or text files in this folder.").color(p.soft)); }
-                for file in &folder.files {
-                    let inside = file.strip_prefix(&folder.path).unwrap_or(file);
-                    let mut words = egui::text::LayoutJob::default();
-                    let font = egui::FontId::proportional(14.0);
-                    words.append(&file.file_name().unwrap_or_default().to_string_lossy(), 0.0, egui::TextFormat::simple(font, p.ink));
-                    if let Some(parent) = inside.parent().filter(|d| !d.as_os_str().is_empty()) { words.append(&parent.display().to_string(), 8.0, egui::TextFormat::simple(egui::FontId::proportional(12.0), p.soft)) }
-                    let row = ui.add(Button::selectable(here == Some(file), words).truncate().min_size(vec2(ui.available_width(), 0.0)));
-                    if row.on_hover_text(inside.display().to_string()).clicked() { open = Some(file.clone()) }
-                }
+                tree(ui, &folder.path, &folder.files, here, p, &mut open);
             });
         } else { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
         ui.add_space(4.0);
@@ -547,6 +542,8 @@ impl App {
                     });
                 }
                 ui.add_space(4.0);
+                let fonts: Vec<(Option<String>, &str)> = std::iter::once((None, "IBM Plex Mono (built in)")).chain(theme::system_fonts().iter().map(|n| (Some(n.clone()), n.as_str()))).collect();
+                row(ui, "Font", "Any font on this computer. Tables line up best in fonts whose letters all have one width.", &mut |ui| choice(ui, "font", &mut s.font, &fonts));
                 row(ui, "Text size", "", &mut |ui| ui.add(Slider::new(&mut s.font_size, SIZES).integer()));
                 row(ui, "Live rendering", "Off shows the plain Markdown.", &mut |ui| switch(ui, &mut s.enabled));
                 row(ui, "Strength of faint symbols", "How visible symbols are on the line you are editing.", &mut |ui| ui.add(Slider::new(&mut s.ghost_opacity, 0.0..=1.0).step_by(0.05)));
@@ -578,6 +575,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let p = Palette::pick(&self.settings.look, ctx.system_theme() == Some(egui::Theme::Dark), &self.themes);
         if self.painted != Some(p) { p.apply(&ctx); self.painted = Some(p) }
+        if self.font.as_ref() != Some(&self.settings.font) { install_fonts(&ctx, self.settings.font.as_deref()); self.font = Some(self.settings.font.clone()) }
 
         while let Ok(reply) = self.replies.1.try_recv() {
             match reply {
@@ -689,6 +687,32 @@ fn matches(text: &str, words: &str) -> Vec<Span> {
     let lower = text.to_lowercase();
     let (text, words) = if lower.len() == text.len() { (lower.as_str(), words.to_lowercase()) } else { (text, words.to_string()) };
     text.match_indices(&words).map(|(at, found)| at..at + found.len()).collect()
+}
+
+/// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
+fn tree(ui: &mut Ui, dir: &Path, files: &[PathBuf], here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>) {
+    let mut folders: std::collections::BTreeMap<String, (PathBuf, Vec<PathBuf>)> = Default::default();
+    let mut own = vec![];
+    for file in files {
+        let mut parts = file.strip_prefix(dir).unwrap_or(file).components();
+        match (parts.next(), parts.next()) {
+            (Some(first), Some(_)) => {
+                let name = first.as_os_str().to_string_lossy();
+                folders.entry(name.to_lowercase()).or_insert_with(|| (dir.join(&*name), vec![])).1.push(file.clone());
+            }
+            _ => own.push(file),
+        }
+    }
+    for (sub, inside) in folders.values() {
+        egui::CollapsingHeader::new(sub.file_name().unwrap_or_default().to_string_lossy()).id_salt(sub)
+            .default_open(here.is_some_and(|h| h.starts_with(sub)))
+            .show(ui, |ui| tree(ui, sub, inside, here, p, open));
+    }
+    for file in own {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let row = ui.add(Button::selectable(here == Some(file.as_path()), RichText::new(&*name).color(p.ink)).truncate().min_size(vec2(ui.available_width(), 0.0)));
+        if row.on_hover_text(&*name).clicked() { *open = Some(file.clone()) }
+    }
 }
 
 fn choice<T: PartialEq + Clone>(ui: &mut Ui, id: &str, value: &mut T, all: &[(T, &str)]) -> egui::Response {
