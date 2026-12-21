@@ -107,6 +107,8 @@ struct App {
     painted: Option<Palette>,
     title: String,
     focus: bool,
+    /// When open files were last compared with the disk, in seconds since start.
+    watched: f64,
     /// The font last handed to egui, so a new choice in Settings is installed once.
     font: Option<Option<String>>,
     /// Set by `--screenshot` or `--self-test`: Craft Anything's checks of a build.
@@ -130,7 +132,7 @@ impl App {
         let font = Some(settings.font.clone());
         let mut app = Self {
             settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, untitled: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
-            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, font, check: None,
+            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
         app.check = check;
@@ -183,6 +185,31 @@ impl App {
             let Some(path) = &doc.path else { continue };
             let now = files::modified(path);
             if now.is_some() && now != doc.modified && !doc.dirty() { reload(doc); }
+        }
+    }
+
+    /// Notices files that other programs change while they are open here: takes the new text in,
+    /// or asks which version wins when this copy has unsaved changes too.
+    fn watch(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        ctx.request_repaint_after_secs(1.0);
+        if now - self.watched < 1.0 { return }
+        self.watched = now;
+        for doc in &mut self.docs {
+            let Some(path) = &doc.path else { continue };
+            let on_disk = files::modified(path);
+            if on_disk.is_none() || on_disk == doc.modified { continue }
+            if !doc.dirty() { reload(doc); }
+            else if self.ask.is_none() { self.ask = Some(Ask::Changed(doc.id, Then::Stay)) }
+        }
+    }
+
+    /// Saves every changed file that has a place on disk, as the window loses focus.
+    fn autosave(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        let changed: Vec<u64> = self.docs.iter().filter(|d| d.path.is_some() && d.dirty()).map(|d| d.id).collect();
+        for id in changed {
+            if self.ask.is_some() { break }
+            self.save(ctx, frame, id, false, Then::Stay);
         }
     }
 
@@ -435,7 +462,7 @@ impl App {
         let name = self.docs[index].name.clone();
         let (title, detail, answers) = match ask {
             Ask::Unsaved(..) => (format!("Save changes to {name}?"), "If you don't save, your changes are lost.", ["Save", "Don't save"]),
-            Ask::Changed(..) => (format!("{name} changed outside {APP}"), "Another program saved this file after you opened it.", ["Keep my version", "Use the other version"]),
+            Ask::Changed(..) => (format!("{name} changed on disk"), "Another program changed this file while it has unsaved changes here.", ["Overwrite it with mine", "Load the changes from disk"]),
         };
         let (unsaved, page) = (matches!(ask, Ask::Unsaved(..)), self.docs[self.active].page.id);
         let mut answer = None;
@@ -446,7 +473,8 @@ impl App {
             ui.add_space(12.0);
             answer = ui.horizontal(|ui| answer_buttons(ui, p, answers, unsaved, page)).inner;
         });
-        let Some(answer) = answer.or(modal.should_close().then_some(2)) else { return };
+        // Which version wins can't be left unanswered: that question only closes through its buttons.
+        let Some(answer) = answer.or((modal.should_close() && unsaved).then_some(2)) else { return };
         self.ask = None;
         self.focus = true;
         match (ask, answer) {
@@ -585,12 +613,15 @@ impl eframe::App for App {
         if self.font.as_ref() != Some(&self.settings.font) { install_fonts(&ctx, self.settings.font.as_deref()); self.font = Some(self.settings.font.clone()) }
 
         self.answered(&ctx, frame);
-        let (focused, dropped, closing) = ctx.input(|i| (
+        let (focused, left, dropped, closing) = ctx.input(|i| (
             i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))),
+            i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))),
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
             i.viewport().close_requested(),
         ));
         if focused { self.refresh() }
+        if left { self.autosave(&ctx, frame) }
+        self.watch(&ctx);
         for path in dropped { if path.is_dir() { self.open_folder(path) } else { self.open(&ctx, &path) } }
         if closing && !self.quitting && self.docs.iter().any(Doc::dirty) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
