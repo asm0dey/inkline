@@ -17,14 +17,7 @@ fn seen_with(text: &str, cursor: usize, settings: &Settings) -> String {
 
         let mut out = String::new();
         for (i, c) in text.char_indices() {
-            for mark in &styled.marks {
-                match mark {
-                    Mark::Task { at, done } if at.start == i => out.push(if *done { '☑' } else { '☐' }),
-                    Mark::Bullet { at } if at.start == i => out.push('•'),
-                    Mark::Callout { at, kind, .. } if *at == i => out.push(if *kind == CalloutKind::Note { 'ⓘ' } else { '◇' }),
-                    _ => {}
-                }
-            }
+            out.extend(styled.marks.iter().filter_map(|mark| stand_in(mark, i)));
             let has = |want: &dyn Fn(&Op) -> bool| styled.ops.iter().any(|(span, op)| span.contains(&i) && want(op));
             if has(&|op| matches!(op, Op::Hide | Op::Blank)) { continue }
             let ghost = |at: usize| styled.ops.iter().any(|(span, op)| span.contains(&at) && *op == Op::Fade(settings.ghost_opacity));
@@ -34,6 +27,16 @@ fn seen_with(text: &str, cursor: usize, settings: &Settings) -> String {
         }
         out
     })
+}
+
+/// The symbol a reader sees in place of a mark that starts at `i`.
+fn stand_in(mark: &Mark, i: usize) -> Option<char> {
+    match mark {
+        Mark::Task { at, done } if at.start == i => Some(if *done { '☑' } else { '☐' }),
+        Mark::Bullet { at } if at.start == i => Some('•'),
+        Mark::Callout { at, kind, .. } if *at == i => Some(if *kind == CalloutKind::Note { 'ⓘ' } else { '◇' }),
+        _ => None,
+    }
 }
 fn seen(text: &str, cursor: usize) -> String { seen_with(text, cursor, &Settings::default()) }
 

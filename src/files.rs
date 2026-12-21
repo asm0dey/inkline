@@ -28,7 +28,7 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
 pub fn modified(path: &Path) -> Option<SystemTime> { fs::metadata(path).and_then(|m| m.modified()).ok() }
 
 pub fn is_text(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| TEXT_TYPES.contains(&e.to_lowercase().as_str()))
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| TEXT_TYPES.contains(&e.to_lowercase().as_str()))
 }
 
 /// Finds `target` under `base`: the exact name first, then a single match ignoring capitals.

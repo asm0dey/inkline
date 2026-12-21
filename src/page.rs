@@ -3,7 +3,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Pos2, Rect, Response, Sense, Shape, Stroke, TextBuffer, TextEdit, Ui, Vec2, WidgetInfo, Role,
-    load::{SizedTexture, TexturePoll}, pos2, text::{CCursor, CCursorRange, CharIndex, LayoutJob}, text_edit::TextEditState, vec2,
+    load::{SizedTexture, TexturePoll}, pos2, text::{CCursor, CCursorRange, CharIndex, LayoutJob}, text_edit::{TextEditOutput, TextEditState}, vec2,
 };
 use crate::{
     diagrams::Drawing,
@@ -11,7 +11,7 @@ use crate::{
     format::toggle_task,
     markdown::{CalloutKind, Element, Kind, Span, line_at, parse},
     settings::Settings,
-    style::{BOLD, CODE, GRID_GAP, LETTER, LINK, LINE, Mark, Styled, View, callout_body, callout_name, job, style},
+    style::{BOLD, CODE, GRID_GAP, LETTER, LINK, LINE, Line, Mark, Styled, View, callout_body, callout_name, job, style},
     theme::{Palette, writing},
 };
 
@@ -97,74 +97,21 @@ impl Page {
 
     pub fn show(&mut self, ui: &mut Ui, setup: &Setup) -> Option<Link> {
         let ctx = ui.ctx().clone();
-        let palette = setup.palette;
         let elements = self.elements();
-        if !std::mem::replace(&mut self.folded_once, true) && setup.markdown {
-            // `[!NOTE]-` starts folded, unless the cursor is already inside it.
-            self.folds = elements.iter().filter(|e| matches!(&e.kind, Kind::Quote { callout: Some(c), .. } if c.collapsed)
-                && callout_body(&self.text, e).is_some_and(|body| !(self.cursor > body.start && self.cursor <= body.end))).map(|e| e.span.start).collect();
-        }
-
-        let mut pictures: BTreeMap<String, Picture> = BTreeMap::new();
-        if setup.settings.images && setup.settings.enabled && setup.markdown {
-            for element in elements.iter() {
-                if let Kind::Image { url, .. } = &element.kind && !pictures.contains_key(url) { pictures.insert(url.clone(), load(&ctx, url, setup)); }
-            }
-        }
-
-        if let Some(span) = &self.jump {
-            let mut state = TextEditState::load(&ctx, self.id).unwrap_or_default();
-            let at = |byte: usize| CCursor::new(self.text[..floor(&self.text, byte)].chars().count());
-            state.cursor.set_char_range(Some(CCursorRange::two(at(span.start), at(span.end))));
-            state.store(&ctx, self.id);
-            self.cursor = floor(&self.text, span.end);
-            self.settled = Some(self.cursor);
-            self.moved_at = ui.input(|i| i.time);
-        }
+        if !std::mem::replace(&mut self.folded_once, true) && setup.markdown { self.fold_collapsed(&elements) }
+        let pictures = pictures(&ctx, &elements, setup);
+        self.apply_jump(ui);
 
         let background = ui.painter().add(Shape::Noop);
         let before = self.text.clone();
-        let (cursor, folds, cache) = (self.settled, &self.folds, &mut self.cache);
-        let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, width: f32| {
-            let text = buffer.as_str();
-            let key = Key {
-                text: text.to_string(), cursor, settings: setup.settings.clone(), palette: *palette, size: setup.size, width, folds: folds.clone(), found: setup.found.to_vec(),
-                pictures: pictures.values().map(|p| match p { Picture::Ready(texture) => Some(texture.size.into()), _ => None }).collect(), markdown: setup.markdown,
-            };
-            if cache.as_ref().is_none_or(|(old, ..)| *old != key) {
-                let size = |url: &str| match pictures.get(url) { Some(Picture::Ready(texture)) => Some(texture.size.into()), _ => None };
-                let view = View { settings: setup.settings, palette, size: setup.size, width, cursor, folds, picture: &size, found: setup.found };
-                let parsed = if !setup.markdown { vec![] } else if text == before { elements.to_vec() } else { parse(text) };
-                let styled = style(text, &parsed, &view);
-                let job = job(text, &styled, &view);
-                *cache = Some((key, job, Rc::new(styled)));
-            }
-            let (_, job, styled) = cache.as_ref().expect("just filled");
-            let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
-            if styled.sides.is_empty() { galley } else { move_sideways(&galley, text, &styled.sides, width) }
-        };
-
-        // The page draws its own cursor: the built-in one is as tall as the line, which looks wrong beside a picture.
-        let stroke = std::mem::replace(&mut ui.visuals_mut().text_cursor.stroke.color, Color32::TRANSPARENT);
-        let output = TextEdit::multiline(&mut self.text).id(self.id).frame(egui::Frame::NONE).desired_width(setup.width)
-            .min_size(vec2(setup.width, setup.height)).lock_focus(true).cursor_at_end(false).font(FontId::monospace(setup.size)).layouter(&mut layouter).show(ui);
-        ui.visuals_mut().text_cursor.stroke.color = stroke;
+        let output = self.edit(ui, setup, &pictures, &elements, &before);
         let response: &Response = &output.response.response;
         let galley = &output.galley;
         let now = ui.input(|i| i.time);
 
         if self.text != before { self.follow(&before) }
-        let mut cursor = output.state.cursor.char_range().map_or(self.cursor, |range| byte_at(&self.text, range.primary.index.0));
-        if self.text == before && self.jump.is_none() && !self.folds.is_empty() {
-            for element in self.elements().iter().filter(|e| self.folds.contains(&e.span.start)) {
-                let Some(body) = callout_body(&self.text, element) else { continue };
-                if cursor <= body.start || cursor > body.end { continue }
-                // Arrow keys step over what is folded away.
-                cursor = if self.cursor <= body.start && body.end < self.text.len() { body.end + 1 } else { body.start };
-                self.jump = Some(cursor..cursor);
-                ctx.request_discard("the cursor steps over a fold");
-            }
-        }
+        let cursor = output.state.cursor.char_range().map_or(self.cursor, |range| byte_at(&self.text, range.primary.index.0));
+        let cursor = self.step_over_folds(&ctx, &before, cursor);
         if cursor != self.cursor || self.text != before { self.cursor = cursor; self.moved_at = now }
         let begun = self.settled.is_some() || self.cursor != 0 || self.text != before || response.clicked();
         if begun && !ui.input(|i| i.pointer.any_down()) && self.settled != Some(self.cursor) {
@@ -190,34 +137,111 @@ impl Page {
         }
         ui.painter().set(background, Shape::Vec(back));
 
-        let link_at = |at: usize| self.parsed.1.iter().filter(|e| setup.markdown && setup.settings.links && e.span.contains(&at))
-            .find_map(|e| match &e.kind { Kind::Link { url, note, .. } => Some((url, *note)), _ => None });
         let command = ui.input(|i| i.modifiers.command);
         let mut link = None;
-        if let Some(Action::Go(at)) = action && command && let Some((url, note)) = link_at(at) { link = Some(Link { url: url.clone(), note }); action = None }
-        if response.hovered() && let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) && let Some(at) = canvas.byte_under(pointer) {
-            if let Some((url, note)) = link_at(at) {
-                if command {
-                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    if response.clicked() { link = Some(Link { url: url.clone(), note }) }
-                }
-                let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
-                response.clone().on_hover_text_at_pointer(format!("{url}\n{key} and click to open"));
-            }
-        }
+        if let Some(Action::Go(at)) = action && command && let Some((url, note)) = self.link_at(setup, at) { link = Some(Link { url: url.clone(), note }); action = None }
+        if let Some(found) = self.hover_link(ui, response, &canvas, setup, command) { link = Some(found) }
 
+        let Some(action) = action else { return link };
+        self.act(&ctx, action, now);
+        ctx.request_repaint();
+        link
+    }
+
+    /// `[!NOTE]-` starts folded, unless the cursor is already inside it.
+    fn fold_collapsed(&mut self, elements: &[Element]) {
+        self.folds = elements.iter().filter(|e| matches!(&e.kind, Kind::Quote { callout: Some(c), .. } if c.collapsed)
+            && callout_body(&self.text, e).is_some_and(|body| !(self.cursor > body.start && self.cursor <= body.end))).map(|e| e.span.start).collect();
+    }
+
+    /// Puts the selection where `select` or `replace` asked for it.
+    fn apply_jump(&mut self, ui: &Ui) {
+        let Some(span) = &self.jump else { return };
+        let ctx = ui.ctx();
+        let mut state = TextEditState::load(ctx, self.id).unwrap_or_default();
+        let at = |byte: usize| CCursor::new(self.text[..floor(&self.text, byte)].chars().count());
+        state.cursor.set_char_range(Some(CCursorRange::two(at(span.start), at(span.end))));
+        state.store(ctx, self.id);
+        self.cursor = floor(&self.text, span.end);
+        self.settled = Some(self.cursor);
+        self.moved_at = ui.input(|i| i.time);
+    }
+
+    /// The text box itself, laid out by the page's own styling, which is kept until something it depends on changes.
+    fn edit(&mut self, ui: &mut Ui, setup: &Setup, pictures: &BTreeMap<String, Picture>, elements: &[Element], before: &str) -> TextEditOutput {
+        let palette = setup.palette;
+        let (cursor, folds, cache) = (self.settled, &self.folds, &mut self.cache);
+        let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, width: f32| {
+            let text = buffer.as_str();
+            let key = Key {
+                text: text.to_string(), cursor, settings: setup.settings.clone(), palette: *palette, size: setup.size, width, folds: folds.clone(), found: setup.found.to_vec(),
+                pictures: pictures.values().map(|p| match p { Picture::Ready(texture) => Some(texture.size.into()), _ => None }).collect(), markdown: setup.markdown,
+            };
+            if cache.as_ref().is_none_or(|(old, ..)| *old != key) {
+                let size = |url: &str| match pictures.get(url) { Some(Picture::Ready(texture)) => Some(texture.size.into()), _ => None };
+                let view = View { settings: setup.settings, palette, size: setup.size, width, cursor, folds, picture: &size, found: setup.found };
+                let parsed = if !setup.markdown { vec![] } else if text == before { elements.to_vec() } else { parse(text) };
+                let styled = style(text, &parsed, &view);
+                let job = job(text, &styled, &view);
+                *cache = Some((key, job, Rc::new(styled)));
+            }
+            let (_, job, styled) = cache.as_ref().expect("just filled");
+            let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+            if styled.sides.is_empty() { galley } else { move_sideways(&galley, text, &styled.sides, width) }
+        };
+
+        // The page draws its own cursor: the built-in one is as tall as the line, which looks wrong beside a picture.
+        let stroke = std::mem::replace(&mut ui.visuals_mut().text_cursor.stroke.color, Color32::TRANSPARENT);
+        let output = TextEdit::multiline(&mut self.text).id(self.id).frame(egui::Frame::NONE).desired_width(setup.width)
+            .min_size(vec2(setup.width, setup.height)).lock_focus(true).cursor_at_end(false).font(FontId::monospace(setup.size)).layouter(&mut layouter).show(ui);
+        ui.visuals_mut().text_cursor.stroke.color = stroke;
+        output
+    }
+
+    /// Arrow keys step over what is folded away.
+    fn step_over_folds(&mut self, ctx: &egui::Context, before: &str, mut cursor: usize) -> usize {
+        if self.text != before || self.jump.is_some() || self.folds.is_empty() { return cursor }
+        for element in self.elements().iter().filter(|e| self.folds.contains(&e.span.start)) {
+            let Some(body) = callout_body(&self.text, element) else { continue };
+            if cursor <= body.start || cursor > body.end { continue }
+            cursor = if self.cursor <= body.start && body.end < self.text.len() { body.end + 1 } else { body.start };
+            self.jump = Some(cursor..cursor);
+            ctx.request_discard("the cursor steps over a fold");
+        }
+        cursor
+    }
+
+    /// The link at byte `at`, when links are shown.
+    fn link_at(&self, setup: &Setup, at: usize) -> Option<(&String, bool)> {
+        self.parsed.1.iter().filter(|e| setup.markdown && setup.settings.links && e.span.contains(&at))
+            .find_map(|e| match &e.kind { Kind::Link { url, note, .. } => Some((url, *note)), _ => None })
+    }
+
+    /// Shows where the link under the pointer goes, and follows it on a command-click.
+    fn hover_link(&self, ui: &Ui, response: &Response, canvas: &Canvas, setup: &Setup, command: bool) -> Option<Link> {
+        if !response.hovered() { return None }
+        let pointer = ui.input(|i| i.pointer.hover_pos())?;
+        let (url, note) = self.link_at(setup, canvas.byte_under(pointer)?)?;
+        let mut link = None;
+        if command {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if response.clicked() { link = Some(Link { url: url.clone(), note }) }
+        }
+        let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        response.clone().on_hover_text_at_pointer(format!("{url}\n{key} and click to open"));
+        link
+    }
+
+    fn act(&mut self, ctx: &egui::Context, action: Action, now: f64) {
         match action {
-            Some(Action::Toggle(at)) => {
+            Action::Toggle(at) => {
                 let elements = self.elements();
                 if let Some((span, with)) = toggle_task(&self.text, &elements, at) { self.text.replace_range(span, &with) }
             }
-            Some(Action::Fold(at)) => { if !self.folds.remove(&at) { self.folds.insert(at); } }
-            Some(Action::Go(at)) => { self.jump = Some(at..at); ctx.memory_mut(|m| m.request_focus(self.id)) }
-            Some(Action::Copy(at, code)) => { ctx.copy_text(code); self.copied = Some((at, now)) }
-            None => return link,
+            Action::Fold(at) => { if !self.folds.remove(&at) { self.folds.insert(at); } }
+            Action::Go(at) => { self.jump = Some(at..at); ctx.memory_mut(|m| m.request_focus(self.id)) }
+            Action::Copy(at, code) => { ctx.copy_text(code); self.copied = Some((at, now)) }
         }
-        ctx.request_repaint();
-        link
     }
 }
 
@@ -287,23 +311,9 @@ impl Canvas<'_> {
         let band = self.band(&span);
         if band.bottom() + size * 2.0 < self.clip.top() || band.top() - size * 2.0 > self.clip.bottom() { return None }
         let painter = ui.painter();
-        let mono = FontId::monospace(size * 0.8);
 
         match mark {
-            Mark::Task { at, done } => {
-                let spot = Rect::from_min_max(pos2(self.x(at.start), band.top()), pos2(self.x(at.end), band.bottom()));
-                let square = Rect::from_center_size(spot.center(), Vec2::splat(size));
-                let label = if *done { "Mark task as not done" } else { "Mark task as done" };
-                let response = ui.interact(spot, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *done, label));
-                let edge = if response.hovered() || *done { p.accent } else { p.soft };
-                painter.rect(square, size * 0.2, if *done { p.accent } else { p.page }, Stroke::new(1.5, edge), egui::StrokeKind::Inside);
-                if *done {
-                    let point = |x: f32, y: f32| square.min + square.size() * vec2(x, y);
-                    painter.line(vec![point(0.25, 0.52), point(0.43, 0.7), point(0.76, 0.32)], Stroke::new(size / 8.0, p.page));
-                }
-                response.clicked().then_some(Action::Toggle(at.start))
-            }
+            Mark::Task { at, done } => self.task(ui, id, band, at, *done),
             Mark::Bullet { at } => {
                 painter.circle_filled(pos2((self.x(at.start) + self.x(at.end)) / 2.0, band.center().y), size * 0.16, p.accent);
                 None
@@ -322,125 +332,171 @@ impl Canvas<'_> {
                 let first = line_at(self.text, *at).start;
                 icon(painter, pos2(self.x(first) - size * 0.85, middle), size * 0.42, *kind, p.callout(*kind));
                 body.as_ref()?;
-                let end = self.row(*title_end);
-                let spot = Rect::from_center_size(pos2(self.x(*title_end) + size, (self.top(end) + self.bottom(end)) / 2.0), Vec2::splat(size * 1.5));
-                let response = ui.interact(spot, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if *folded { "Unfold" } else { "Fold" });
-                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} {}", if *folded { "Unfold" } else { "Fold" }, callout_name(*kind))));
-                let (c, r) = (spot.center(), size * 0.28);
-                let points = if *folded { [vec2(-r * 0.6, -r), vec2(r * 0.8, 0.0), vec2(-r * 0.6, r)] } else { [vec2(-r, -r * 0.6), vec2(r, -r * 0.6), vec2(0.0, r * 0.8)] };
-                painter.add(Shape::convex_polygon(points.map(|v| c + v).to_vec(), if response.hovered() { p.ink } else { p.callout(*kind) }, Stroke::NONE));
-                response.clicked().then_some(Action::Fold(*at))
+                self.fold_button(ui, id, *at, *kind, *title_end, *folded)
             }
             Mark::Code { span, copy, problem } => {
                 back.push(Shape::rect_filled(band, 6.0, p.tint));
                 let first = line_at(self.text, span.start);
                 let middle = band.top() + (self.bottom(self.row(span.start)) - self.top(self.row(span.start))) / 2.0;
                 if let Some(problem) = problem { painter.text(pos2(self.x(first.end) + size, middle), Align2::LEFT_CENTER, problem, FontId::proportional(size * 0.8), p.caution); }
-                let copy = copy.as_ref()?;
-                let fresh = copied.is_some_and(|(at, when)| at == span.start && ui.input(|i| i.time) < when + 1.5);
-                if fresh { ui.ctx().request_repaint_after_secs(0.5) }
-                let spot = Rect::from_center_size(pos2(band.right() - 36.0, middle), vec2(60.0, 22.0));
-                let response = ui.interact(spot, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Copy this code block"));
-                if response.hovered() { painter.rect_filled(spot, 5.0, p.line); }
-                painter.text(spot.center(), Align2::CENTER_CENTER, if fresh { "Copied" } else { "Copy" }, FontId::proportional(13.0), p.soft);
-                response.clicked().then(|| Action::Copy(span.start, copy.clone()))
+                self.copy_button(ui, id, pos2(band.right() - 36.0, middle), span.start, copy.as_ref()?, copied)
             }
             Mark::Picture { at, url, alt, size: shown } => {
                 let corner = pos2(self.x(*at), band.center().y);
-                let (texture, shown) = match (pictures.get(url), shown) {
-                    (Some(Picture::Ready(texture)), Some(shown)) => (texture, Vec2::from(*shown)),
-                    (other, _) => {
-                        let loading = matches!(other, Some(Picture::Loading));
-                        if !loading { icon(painter, corner + vec2(size * 0.5, 0.0), size * 0.36, CalloutKind::Warning, p.soft) }
-                        painter.text(corner + vec2(size * 1.2, 0.0), Align2::LEFT_CENTER, if loading { "loading picture" } else { "image not found" }, FontId::proportional(size * 0.85), p.soft);
-                        return None;
-                    }
-                };
-                let rect = Rect::from_min_size(corner - vec2(0.0, shown.y / 2.0), shown);
-                painter.add(egui::epaint::RectShape::filled(rect, 4.0, Color32::WHITE).with_texture(texture.id, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))));
-                let response = ui.interact(rect, id, Sense::click());
-                response.widget_info(|| WidgetInfo::labeled(Role::Image, true, alt));
-                let clicked = response.clicked();
-                let large = texture.size * (600.0 / texture.size.x).min(450.0 / texture.size.y).min(1.0);
-                if large.x > shown.x { response.on_hover_ui(|ui| {
-                    ui.image(SizedTexture::new(texture.id, large));
-                    if !alt.is_empty() { ui.label(alt); }
-                }); }
-                clicked.then_some(Action::Go(*at))
-            }
-            Mark::Diagram { code, drawing, size: [w, h], .. } => {
-                let rect = Rect::from_min_size(pos2(band.left() + (self.setup.width - w).max(0.0) / 2.0, band.center().y - h / 2.0), vec2(*w, *h));
-                let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Click to edit the diagram");
-                response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Diagram"));
-                match &**drawing {
-                    Drawing::Picture { name, svg, .. } => {
-                        ui.ctx().include_bytes(name.clone(), svg.clone());
-                        match egui::Image::from_uri(name).load_for_size(ui.ctx(), rect.size()) {
-                            Ok(TexturePoll::Ready { texture }) => { painter.image(texture.id, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE); }
-                            Ok(_) => ui.ctx().request_repaint(),
-                            Err(error) => { painter.text(rect.left_top(), Align2::LEFT_TOP, error.to_string(), mono, p.caution); }
-                        }
-                    }
-                    Drawing::Text(lines) => {
-                        let mut job = LayoutJob::simple(lines.clone(), FontId::monospace(size), p.ink, f32::INFINITY);
-                        job.sections[0].format.line_height = Some(size * 1.3);
-                        painter.galley(rect.min, ui.fonts_mut(|f| f.layout_job(job)), p.ink);
-                    }
-                    Drawing::Failed(_) => {}
+                match (pictures.get(url), shown) {
+                    (Some(Picture::Ready(texture)), Some(shown)) => self.picture(ui, id, corner, texture, Vec2::from(*shown), alt).then_some(Action::Go(*at)),
+                    (other, _) => { self.no_picture(painter, corner, matches!(other, Some(Picture::Loading))); None }
                 }
-                response.clicked().then_some(Action::Go((*code).min(self.text.len())))
             }
-            Mark::Grid { at, cells, widths, sides } => {
-                let letter = size * LETTER;
-                let line = (size * LINE).round();
-                let left = band.left();
-                let starts: Vec<f32> = widths.iter().scan(0, |x, w| { let at = *x; *x += w + GRID_GAP; Some(left + at as f32 * letter) }).collect();
-                let right = starts.last().zip(widths.last()).map_or(left, |(x, w)| x + *w as f32 * letter);
-                let mut y = band.top() + line * 0.25;
-                for (index, row) in cells.iter().enumerate() {
-                    for (column, cell) in row.iter().enumerate().take(widths.len()) {
-                        for (k, pieces) in cell.iter().enumerate() {
-                            let mut job = LayoutJob::default();
-                            for (words, look) in pieces {
-                                let format = egui::TextFormat {
-                                    font_id: FontId::new(size, writing(index == 0 || look & BOLD != 0, false)),
-                                    color: if look & LINK != 0 { p.accent } else { p.ink },
-                                    background: if look & CODE != 0 { p.tint } else { Color32::TRANSPARENT },
-                                    background_corner_radius: CornerRadius::same(3),
-                                    ..Default::default()
-                                };
-                                job.append(words, 0.0, format);
-                            }
-                            let used = pieces.iter().map(|(w, _)| w.chars().count()).sum::<usize>().min(widths[column]);
-                            let x = starts[column] + (widths[column] - used) as f32 * letter * sides.get(column).copied().unwrap_or(0.0);
-                            let galley = ui.fonts_mut(|f| f.layout_job(job));
-                            painter.galley(pos2(x, y + k as f32 * line + (line - galley.size().y) / 2.0), galley, p.ink);
-                        }
-                    }
-                    y += row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32 * line;
-                    let heavy = index == 0 || index + 1 == cells.len();
-                    painter.hline(left..=right, y, Stroke::new(if heavy { 2.0 } else { 1.0 }, if heavy { p.soft } else { p.line }));
-                }
-                let response = ui.interact(Rect::from_min_max(pos2(left, band.top()), pos2(right, y)), id, Sense::click()).on_hover_cursor(CursorIcon::Text);
-                response.widget_info(|| WidgetInfo::labeled(Role::Table, true, "Table"));
-                response.clicked().then_some(Action::Go(*at))
-            }
-            Mark::Table { divider, rows, label, align, .. } => {
-                let right = |row: &Span| self.x(row.end);
-                let edge = rows.iter().map(right).fold(0.0, f32::max);
-                let line = |y: f32, width: f32| { painter.hline(self.x(span.start)..=edge, y, Stroke::new(width, if width > 1.0 { p.soft } else { p.line })); };
-                if divider.end > 0 { line(self.band(divider).center().y, 2.0) }
-                for (index, row) in rows.iter().enumerate().skip(1) { line(self.band(row).bottom(), if index + 1 == rows.len() { 2.0 } else { 1.0 }) }
-                if let Some((at, words)) = label { painter.text(pos2(self.x(span.start), self.band(&(*at..*at)).bottom()), Align2::LEFT_BOTTOM, words, FontId::proportional(size * 0.75), p.soft); }
-                for (at, side) in align {
-                    let c = pos2(self.x(*at) + size * 0.4, self.band(&(*at..*at)).center().y);
-                    let points = if *side == 0.0 { vec![vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0)] } else { vec![vec2(*side, 0.0), vec2(-side * 0.7, -1.0), vec2(-side * 0.7, 1.0)] };
-                    painter.add(Shape::closed_line(points.into_iter().map(|v| c + v * size * 0.2).collect(), Stroke::new(1.0, p.soft)));
-                }
-                None
-            }
+            Mark::Diagram { code, drawing, size, .. } => self.diagram(ui, id, band, drawing, *size).then_some(Action::Go((*code).min(self.text.len()))),
+            Mark::Grid { at, cells, widths, sides } => self.grid(ui, id, band, cells, widths, sides).then_some(Action::Go(*at)),
+            Mark::Table { divider, rows, label, align, .. } => { self.table(painter, &span, divider, rows, label.as_ref(), align); None }
         }
+    }
+
+    fn task(&self, ui: &Ui, id: Id, band: Rect, at: &Span, done: bool) -> Option<Action> {
+        let (p, size, painter) = (self.setup.palette, self.setup.size, ui.painter());
+        let spot = Rect::from_min_max(pos2(self.x(at.start), band.top()), pos2(self.x(at.end), band.bottom()));
+        let square = Rect::from_center_size(spot.center(), Vec2::splat(size));
+        let label = if done { "Mark task as not done" } else { "Mark task as done" };
+        let response = ui.interact(spot, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, done, label));
+        let edge = if response.hovered() || done { p.accent } else { p.soft };
+        painter.rect(square, size * 0.2, if done { p.accent } else { p.page }, Stroke::new(1.5, edge), egui::StrokeKind::Inside);
+        if done {
+            let point = |x: f32, y: f32| square.min + square.size() * vec2(x, y);
+            painter.line(vec![point(0.25, 0.52), point(0.43, 0.7), point(0.76, 0.32)], Stroke::new(size / 8.0, p.page));
+        }
+        response.clicked().then_some(Action::Toggle(at.start))
+    }
+
+    /// The arrow after a callout's title that folds its body away.
+    fn fold_button(&self, ui: &Ui, id: Id, at: usize, kind: CalloutKind, title_end: usize, folded: bool) -> Option<Action> {
+        let (p, size, painter) = (self.setup.palette, self.setup.size, ui.painter());
+        let end = self.row(title_end);
+        let spot = Rect::from_center_size(pos2(self.x(title_end) + size, (self.top(end) + self.bottom(end)) / 2.0), Vec2::splat(size * 1.5));
+        let response = ui.interact(spot, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if folded { "Unfold" } else { "Fold" });
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} {}", if folded { "Unfold" } else { "Fold" }, callout_name(kind))));
+        let (c, r) = (spot.center(), size * 0.28);
+        let points = if folded { [vec2(-r * 0.6, -r), vec2(r * 0.8, 0.0), vec2(-r * 0.6, r)] } else { [vec2(-r, -r * 0.6), vec2(r, -r * 0.6), vec2(0.0, r * 0.8)] };
+        painter.add(Shape::convex_polygon(points.map(|v| c + v).to_vec(), if response.hovered() { p.ink } else { p.callout(kind) }, Stroke::NONE));
+        response.clicked().then_some(Action::Fold(at))
+    }
+
+    /// The button at the end of a code block's first line that copies the code starting at `at`.
+    fn copy_button(&self, ui: &Ui, id: Id, centre: Pos2, at: usize, copy: &str, copied: Option<(usize, f64)>) -> Option<Action> {
+        let (p, painter) = (self.setup.palette, ui.painter());
+        let fresh = copied.is_some_and(|(block, when)| block == at && ui.input(|i| i.time) < when + 1.5);
+        if fresh { ui.ctx().request_repaint_after_secs(0.5) }
+        let spot = Rect::from_center_size(centre, vec2(60.0, 22.0));
+        let response = ui.interact(spot, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Copy this code block"));
+        if response.hovered() { painter.rect_filled(spot, 5.0, p.line); }
+        painter.text(spot.center(), Align2::CENTER_CENTER, if fresh { "Copied" } else { "Copy" }, FontId::proportional(13.0), p.soft);
+        response.clicked().then(|| Action::Copy(at, copy.to_owned()))
+    }
+
+    /// A loaded picture, shown larger on hover when it was made smaller to fit. True when clicked.
+    fn picture(&self, ui: &Ui, id: Id, corner: Pos2, texture: &SizedTexture, shown: Vec2, alt: &str) -> bool {
+        let rect = Rect::from_min_size(corner - vec2(0.0, shown.y / 2.0), shown);
+        ui.painter().add(egui::epaint::RectShape::filled(rect, 4.0, Color32::WHITE).with_texture(texture.id, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))));
+        let response = ui.interact(rect, id, Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Image, true, alt));
+        let clicked = response.clicked();
+        let large = texture.size * (600.0 / texture.size.x).min(450.0 / texture.size.y).min(1.0);
+        if large.x > shown.x { response.on_hover_ui(|ui| {
+            ui.image(SizedTexture::new(texture.id, large));
+            if !alt.is_empty() { ui.label(alt); }
+        }); }
+        clicked
+    }
+
+    /// What stands in for a picture that is still loading or cannot be found.
+    fn no_picture(&self, painter: &egui::Painter, corner: Pos2, loading: bool) {
+        let (p, size) = (self.setup.palette, self.setup.size);
+        if !loading { icon(painter, corner + vec2(size * 0.5, 0.0), size * 0.36, CalloutKind::Warning, p.soft) }
+        painter.text(corner + vec2(size * 1.2, 0.0), Align2::LEFT_CENTER, if loading { "loading picture" } else { "image not found" }, FontId::proportional(size * 0.85), p.soft);
+    }
+
+    /// A drawn diagram, centred on the page. True when clicked.
+    fn diagram(&self, ui: &Ui, id: Id, band: Rect, drawing: &Drawing, [w, h]: [f32; 2]) -> bool {
+        let (p, size, painter) = (self.setup.palette, self.setup.size, ui.painter());
+        let rect = Rect::from_min_size(pos2(band.left() + (self.setup.width - w).max(0.0) / 2.0, band.center().y - h / 2.0), vec2(w, h));
+        let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Click to edit the diagram");
+        response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Diagram"));
+        match drawing {
+            Drawing::Picture { name, svg, .. } => {
+                ui.ctx().include_bytes(name.clone(), svg.clone());
+                match egui::Image::from_uri(name).load_for_size(ui.ctx(), rect.size()) {
+                    Ok(TexturePoll::Ready { texture }) => { painter.image(texture.id, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE); }
+                    Ok(_) => ui.ctx().request_repaint(),
+                    Err(error) => { painter.text(rect.left_top(), Align2::LEFT_TOP, error.to_string(), FontId::monospace(size * 0.8), p.caution); }
+                }
+            }
+            Drawing::Text(lines) => {
+                let mut job = LayoutJob::simple(lines.clone(), FontId::monospace(size), p.ink, f32::INFINITY);
+                job.sections[0].format.line_height = Some(size * 1.3);
+                painter.galley(rect.min, ui.fonts_mut(|f| f.layout_job(job)), p.ink);
+            }
+            Drawing::Failed(_) => {}
+        }
+        response.clicked()
+    }
+
+    /// A table too wide for the page, drawn as a grid with rules between its rows. True when clicked.
+    fn grid(&self, ui: &Ui, id: Id, band: Rect, cells: &[Vec<Vec<Line>>], widths: &[usize], sides: &[f32]) -> bool {
+        let (p, size, painter) = (self.setup.palette, self.setup.size, ui.painter());
+        let letter = size * LETTER;
+        let line = (size * LINE).round();
+        let left = band.left();
+        let starts: Vec<f32> = widths.iter().scan(0, |x, w| { let at = *x; *x += w + GRID_GAP; Some(left + at as f32 * letter) }).collect();
+        let right = starts.last().zip(widths.last()).map_or(left, |(x, w)| x + *w as f32 * letter);
+        let mut y = band.top() + line * 0.25;
+        for (index, row) in cells.iter().enumerate() {
+            for (column, cell) in row.iter().enumerate().take(widths.len()) {
+                for (k, pieces) in cell.iter().enumerate() {
+                    let mut job = LayoutJob::default();
+                    for (words, look) in pieces { job.append(words, 0.0, cell_format(size, p, index == 0, *look)); }
+                    let used = pieces.iter().map(|(w, _)| w.chars().count()).sum::<usize>().min(widths[column]);
+                    let x = starts[column] + (widths[column] - used) as f32 * letter * sides.get(column).copied().unwrap_or(0.0);
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    painter.galley(pos2(x, y + k as f32 * line + (line - galley.size().y) / 2.0), galley, p.ink);
+                }
+            }
+            y += row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32 * line;
+            let heavy = index == 0 || index + 1 == cells.len();
+            painter.hline(left..=right, y, Stroke::new(if heavy { 2.0 } else { 1.0 }, if heavy { p.soft } else { p.line }));
+        }
+        let response = ui.interact(Rect::from_min_max(pos2(left, band.top()), pos2(right, y)), id, Sense::click()).on_hover_cursor(CursorIcon::Text);
+        response.widget_info(|| WidgetInfo::labeled(Role::Table, true, "Table"));
+        response.clicked()
+    }
+
+    /// The rules, caption and alignment signs drawn around a Markdown table spanning `span`.
+    fn table(&self, painter: &egui::Painter, span: &Span, divider: &Span, rows: &[Span], label: Option<&(usize, String)>, align: &[(usize, f32)]) {
+        let (p, size) = (self.setup.palette, self.setup.size);
+        let right = |row: &Span| self.x(row.end);
+        let edge = rows.iter().map(right).fold(0.0, f32::max);
+        let line = |y: f32, width: f32| { painter.hline(self.x(span.start)..=edge, y, Stroke::new(width, if width > 1.0 { p.soft } else { p.line })); };
+        if divider.end > 0 { line(self.band(divider).center().y, 2.0) }
+        for (index, row) in rows.iter().enumerate().skip(1) { line(self.band(row).bottom(), if index + 1 == rows.len() { 2.0 } else { 1.0 }) }
+        if let Some((at, words)) = label { painter.text(pos2(self.x(span.start), self.band(&(*at..*at)).bottom()), Align2::LEFT_BOTTOM, words, FontId::proportional(size * 0.75), p.soft); }
+        for (at, side) in align {
+            let c = pos2(self.x(*at) + size * 0.4, self.band(&(*at..*at)).center().y);
+            let points = if *side == 0.0 { vec![vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0)] } else { vec![vec2(*side, 0.0), vec2(-side * 0.7, -1.0), vec2(-side * 0.7, 1.0)] };
+            painter.add(Shape::closed_line(points.into_iter().map(|v| c + v * size * 0.2).collect(), Stroke::new(1.0, p.soft)));
+        }
+    }
+}
+
+/// How a piece of a grid cell looks: the head row bold, links in the accent colour, code on a tint.
+fn cell_format(size: f32, p: &Palette, head: bool, look: u8) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: FontId::new(size, writing(head || look & BOLD != 0, false)),
+        color: if look & LINK != 0 { p.accent } else { p.ink },
+        background: if look & CODE != 0 { p.tint } else { Color32::TRANSPARENT },
+        background_corner_radius: CornerRadius::same(3),
+        ..Default::default()
     }
 }
 
@@ -488,6 +544,16 @@ fn move_sideways(galley: &Galley, text: &str, sides: &[(usize, f32)], width: f32
     Arc::new(moved)
 }
 
+/// Every picture the page shows, by address, when pictures are on.
+fn pictures(ctx: &egui::Context, elements: &[Element], setup: &Setup) -> BTreeMap<String, Picture> {
+    let mut pictures: BTreeMap<String, Picture> = BTreeMap::new();
+    if !(setup.settings.images && setup.settings.enabled && setup.markdown) { return pictures }
+    for element in elements {
+        if let Kind::Image { url, .. } = &element.kind && !pictures.contains_key(url) { pictures.insert(url.clone(), load(ctx, url, setup)); }
+    }
+    pictures
+}
+
 fn load(ctx: &egui::Context, url: &str, setup: &Setup) -> Picture {
     let uri = if url.starts_with("https://") || url.starts_with("http://") { url.to_string() } else {
         let path = percent_decode(url.split(['?', '#']).next().unwrap_or_default());
@@ -517,6 +583,9 @@ fn shifted(before: &str, after: &str, at: usize) -> usize {
     if at >= before.len() - tail { (at + after.len()).saturating_sub(before.len()) } else { same.end }
 }
 
+/// The width a page of `size` text gets inside `room`.
+pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).max(200.0).floor() }
+
 #[cfg(test)]
 mod tests {
     use super::shifted;
@@ -529,7 +598,3 @@ mod tests {
         assert_eq!(shifted("aXXb", "ab", 2), 1);
     }
 }
-
-/// The width a page of `size` text gets inside `room`.
-pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).max(200.0).floor() }
-

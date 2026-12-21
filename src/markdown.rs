@@ -202,24 +202,7 @@ fn html(text: &str, places: &[Span]) -> Vec<Element> {
                 "br" | "source" => out.push(Element { span, kind: Kind::Html { text: at..at, side: 0.0 } }),
                 "hr" => out.push(Element { span, kind: Kind::Rule }),
                 _ if !tag.closing => open.push(tag),
-                _ => {
-                    let Some(index) = open.iter().rposition(|t| t.name == tag.name) else { continue };
-                    let first = open.drain(index..).next().expect("just found");
-                    let (inner, span) = (first.span.end..span.start, first.span.start..span.end);
-                    let side = match first.get("align").map(|a| a.to_ascii_lowercase()).as_deref() { Some("center") => 0.5, Some("right") => 1.0, _ if tag.name == "center" => 0.5, _ => 0.0 };
-                    let kind = match tag.name.as_str() {
-                        "b" | "strong" | "summary" => Some(Kind::Bold { text: inner.clone() }),
-                        "i" | "em" => Some(Kind::Italic { text: inner.clone() }),
-                        "s" | "del" | "strike" => Some(Kind::Strike { text: inner.clone() }),
-                        "code" | "kbd" => Some(Kind::Code { text: inner.clone(), code: inner.clone() }),
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(Kind::Heading { level: tag.name.as_bytes()[1] - b'0', text: inner.clone() }),
-                        "a" if first.get("href").is_some() => Some(Kind::Link { text: inner.clone(), url: first.get("href").unwrap_or_default(), note: false }),
-                        "a" | "p" | "div" | "center" | "span" | "u" | "ins" | "small" | "sub" | "sup" | "details" | "picture" => Some(Kind::Html { text: inner.clone(), side }),
-                        _ => None,
-                    };
-                    if side > 0.0 && matches!(kind, Some(Kind::Heading { .. })) { out.push(Element { span: span.clone(), kind: Kind::Html { text: inner, side } }) }
-                    out.extend(kind.map(|kind| Element { span, kind }));
-                }
+                _ => close_html(&mut open, &tag, &mut out),
             }
         }
     }
@@ -228,191 +211,281 @@ fn html(text: &str, places: &[Span]) -> Vec<Element> {
     out
 }
 
+/// Pairs the closing `tag` with the latest open one of its name, and adds what the pair stands for.
+fn close_html(open: &mut Vec<HtmlTag>, tag: &HtmlTag, out: &mut Vec<Element>) {
+    let Some(index) = open.iter().rposition(|t| t.name == tag.name) else { return };
+    let first = open.drain(index..).next().expect("just found");
+    let (inner, span) = (first.span.end..tag.span.start, first.span.start..tag.span.end);
+    let side = match first.get("align").map(|a| a.to_ascii_lowercase()).as_deref() { Some("center") => 0.5, Some("right") => 1.0, _ if tag.name == "center" => 0.5, _ => 0.0 };
+    let kind = match tag.name.as_str() {
+        "b" | "strong" | "summary" => Some(Kind::Bold { text: inner.clone() }),
+        "i" | "em" => Some(Kind::Italic { text: inner.clone() }),
+        "s" | "del" | "strike" => Some(Kind::Strike { text: inner.clone() }),
+        "code" | "kbd" => Some(Kind::Code { text: inner.clone(), code: inner.clone() }),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(Kind::Heading { level: tag.name.as_bytes()[1] - b'0', text: inner.clone() }),
+        "a" if first.get("href").is_some() => Some(Kind::Link { text: inner.clone(), url: first.get("href").unwrap_or_default(), note: false }),
+        "a" | "p" | "div" | "center" | "span" | "u" | "ins" | "small" | "sub" | "sup" | "details" | "picture" => Some(Kind::Html { text: inner.clone(), side }),
+        _ => None,
+    };
+    if side > 0.0 && matches!(kind, Some(Kind::Heading { .. })) { out.push(Element { span: span.clone(), kind: Kind::Html { text: inner, side } }) }
+    out.extend(kind.map(|kind| Element { span, kind }));
+}
+
 const CODE_PREFIXES: [&str; 6] = ["ts:", "typescript:", "js:", "javascript:", "py:", "python:"];
 
 struct Run { span: Span, solid: Vec<Span>, hard_break: bool }
 
 pub fn parse(text: &str) -> Vec<Element> {
     let skip = frontmatter_end(text);
-    let mut out = vec![];
-    if skip > 0 { out.push(Element { span: 0..skip, kind: Kind::Frontmatter }) }
+    let mut state = State { text, out: vec![], open: vec![], quotes: 0, run: None, no_prose: 0, url_end: 0, tags: vec![] };
+    if skip > 0 { state.out.push(Element { span: 0..skip, kind: Kind::Frontmatter }) }
 
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_WIKILINKS;
-    // Open inline elements: where their first and last child is, which is where their symbols stop.
-    let mut open: Vec<(usize, Span)> = vec![];
-    let mut quotes = 0;
-    let mut run: Option<Run> = None;
-    let mut no_prose = 0;
-    let mut url_end = 0;
-    let mut tags = vec![];
-
     for (event, span) in Parser::new_ext(&text[skip..], options).into_offset_iter() {
-        let span = span.start + skip..span.end + skip;
-        let source = &text[span.clone()];
-        let trimmed = span.start..span.start + source.trim_end().len();
+        state.event(event, span.start + skip..span.end + skip);
+    }
+    state.end_run();
+    state.out.extend(html(text, &state.tags));
+    state.out
+}
 
-        let inline = match &event {
-            Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak => true,
-            Event::Start(tag) => matches!(tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }),
-            Event::End(tag) => matches!(tag, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image),
-            _ => false,
-        };
-        if inline && no_prose == 0 {
-            let run = run.get_or_insert_with(|| Run { span: span.clone(), solid: vec![], hard_break: false });
-            run.span.end = run.span.end.max(span.end);
-            run.hard_break |= event == Event::HardBreak;
-            if open.is_empty() && !matches!(event, Event::Text(_) | Event::SoftBreak | Event::HardBreak | Event::End(_)) { run.solid.push(span.clone()) }
-        } else if !inline && let Some(Run { span, solid, hard_break }) = run.take() {
-            out.push(Element { span, kind: Kind::Prose { solid, hard_break } });
-        }
-        if inline && !matches!(event, Event::End(_)) && let Some((_, inside)) = open.last_mut() {
-            inside.start = inside.start.min(span.start);
-            inside.end = inside.end.max(span.end);
-        }
+/// What `parse` carries from one event to the next.
+struct State<'a> {
+    text: &'a str,
+    out: Vec<Element>,
+    /// Open inline elements: where their first and last child is, which is where their symbols stop.
+    open: Vec<(usize, Span)>,
+    quotes: usize,
+    run: Option<Run>,
+    no_prose: usize,
+    url_end: usize,
+    tags: Vec<Span>,
+}
 
-        let mut add = |span: Span, kind: Kind| { out.push(Element { span, kind }); out.len() - 1 };
+fn is_inline(event: &Event) -> bool {
+    match event {
+        Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak => true,
+        Event::Start(tag) => matches!(tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }),
+        Event::End(tag) => matches!(tag, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image),
+        _ => false,
+    }
+}
+
+/// The text a heading shows, without its `#` signs or its setext underline.
+fn heading_text(text: &str, span: &Span, trimmed: &Span) -> Span {
+    let source = &text[span.clone()];
+    let hashes = source.len() - source.trim_start_matches('#').len();
+    let atx = (1..=6).contains(&hashes) && source[hashes..].chars().next().is_none_or(char::is_whitespace);
+    if !atx { return span.start..line_at(text, trimmed.end).start.saturating_sub(1).max(span.start) }
+    let line = &text[span.start..line_at(text, span.start).end.min(span.end)];
+    let body = line[hashes..].trim_start_matches([' ', '\t']);
+    let start = line.len() - body.len();
+    let body = body.trim_end();
+    let bare = body.trim_end_matches('#');
+    let shown = if bare.is_empty() || bare.ends_with([' ', '\t']) { bare.trim_end() } else { body };
+    span.start + start..span.start + start + shown.len()
+}
+
+fn link_kind(text: &str, link_type: LinkType, dest_url: &str, span: &Span) -> Option<Kind> {
+    let note = matches!(link_type, LinkType::WikiLink { .. }).then(|| note_link(&text[span.clone()])).flatten()
+        .filter(|_| !text[..span.start].ends_with('[') && !text[span.end..].starts_with(']'));
+    match (link_type, note) {
+        (_, Some((url, label))) => Some(Kind::Link { text: span.start + label.start..span.start + label.end, url, note: true }),
+        (LinkType::Autolink, _) => Some(Kind::Link { text: span.start + 1..span.end - 1, url: dest_url.to_string(), note: false }),
+        (LinkType::Email, _) => Some(Kind::Link { text: span.start + 1..span.end - 1, url: format!("mailto:{dest_url}"), note: false }),
+        (LinkType::Inline, _) => Some(Kind::Link { text: span.start..span.start, url: dest_url.to_string(), note: false }),
+        // A lone `[word]` or a reference has no address of its own to show or hide.
+        _ => None,
+    }
+}
+
+fn fence(text: &str, info: &str, span: &Span, trimmed: Span) -> Kind {
+    let first = line_at(text, span.start);
+    let last = line_at(text, trimmed.end);
+    let fence = text[span.clone()].as_bytes()[0] as char;
+    let body = text[last.clone()].trim_start_matches([' ', '\t', '>']).trim_end();
+    let closing = (last.start > first.start && body.len() >= 3 && body.chars().all(|c| c == fence))
+        .then(|| trimmed.end - body.len()..trimmed.end);
+    let start = (first.end + 1).min(trimmed.end);
+    let end = if closing.is_some() { (last.start - 1).max(start) } else { trimmed.end.max(start) };
+    let language = info.split([' ', ',', '{']).next().unwrap_or_default().to_string();
+    Kind::Fence { language, code: start..end, closing }
+}
+
+fn table(text: &str, align: Vec<Alignment>, trimmed: &Span) -> Kind {
+    let lines = lines_in(text, trimmed);
+    let line = lines.get(1).cloned().unwrap_or(trimmed.clone());
+    let body = text[line.clone()].trim_start_matches([' ', '\t', '>']);
+    let divider = line.end - body.len()..line.end - body.len() + body.trim_end().len();
+    Kind::Table { align, divider, rows: vec![] }
+}
+
+/// Inline code, past a language prefix such as `ts:`.
+fn code(text: &str, span: Span) -> Kind {
+    let source = &text[span.clone()];
+    let ticks = source.len() - source.trim_start_matches('`').len();
+    let inner = span.start + ticks..span.end - ticks;
+    let shown = &text[inner.clone()];
+    let prefix = CODE_PREFIXES.iter().find(|p| shown.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))).map_or(0, |p| p.len());
+    Kind::Code { text: inner.clone(), code: inner.start + prefix..inner.end }
+}
+
+impl State<'_> {
+    fn add(&mut self, span: Span, kind: Kind) -> usize { self.out.push(Element { span, kind }); self.out.len() - 1 }
+
+    fn event(&mut self, event: Event, span: Span) {
+        let text = self.text;
+        let trimmed = span.start..span.start + text[span.clone()].trim_end().len();
+        self.follow(&event, &span);
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    no_prose += 1;
-                    let hashes = source.len() - source.trim_start_matches('#').len();
-                    let atx = (1..=6).contains(&hashes) && source[hashes..].chars().next().is_none_or(char::is_whitespace);
-                    let heading = if atx {
-                        let line = &text[span.start..line_at(text, span.start).end.min(span.end)];
-                        let body = line[hashes..].trim_start_matches([' ', '\t']);
-                        let start = line.len() - body.len();
-                        let body = body.trim_end();
-                        let bare = body.trim_end_matches('#');
-                        let shown = if bare.is_empty() || bare.ends_with([' ', '\t']) { bare.trim_end() } else { body };
-                        span.start + start..span.start + start + shown.len()
-                    } else {
-                        span.start..line_at(text, trimmed.end).start.saturating_sub(1).max(span.start)
-                    };
-                    add(trimmed, Kind::Heading { level: level as u8, text: heading });
-                }
-                Tag::Emphasis => { let i = add(span.clone(), Kind::Italic { text: span.start + 1..span.end - 1 }); open.push((i, span.end..span.start)) }
-                Tag::Strong => { let i = add(span.clone(), Kind::Bold { text: span.start + 2..span.end - 2 }); open.push((i, span.end..span.start)) }
-                Tag::Strikethrough => {
-                    let n = if source.starts_with("~~") { 2 } else { 1 };
-                    let i = add(span.clone(), Kind::Strike { text: span.start + n..span.end - n });
-                    open.push((i, span.end..span.start));
-                }
-                Tag::Link { link_type, dest_url, .. } => {
-                    let note = matches!(link_type, LinkType::WikiLink { .. }).then(|| note_link(source)).flatten()
-                        .filter(|_| !text[..span.start].ends_with('[') && !text[span.end..].starts_with(']'));
-                    let kind = match (link_type, note) {
-                        (_, Some((url, label))) => Some(Kind::Link { text: span.start + label.start..span.start + label.end, url, note: true }),
-                        (LinkType::Autolink, _) => Some(Kind::Link { text: span.start + 1..span.end - 1, url: dest_url.to_string(), note: false }),
-                        (LinkType::Email, _) => Some(Kind::Link { text: span.start + 1..span.end - 1, url: format!("mailto:{dest_url}"), note: false }),
-                        (LinkType::Inline, _) => Some(Kind::Link { text: span.start..span.start, url: dest_url.to_string(), note: false }),
-                        // A lone `[word]` or a reference has no address of its own to show or hide.
-                        _ => None,
-                    };
-                    let i = kind.map_or(usize::MAX, |kind| add(span.clone(), kind));
-                    open.push((i, span.end..span.start));
-                }
-                Tag::Image { link_type, dest_url, .. } => {
-                    let i = if link_type == LinkType::Inline { add(span.clone(), Kind::Image { url: dest_url.to_string(), alt: String::new(), room: Room::Small }) } else { usize::MAX };
-                    open.push((i, span.end..span.start));
-                }
-                Tag::BlockQuote(_) => {
-                    quotes += 1;
-                    add(trimmed, Kind::Quote { callout: callout(text, span.start), depth: quotes });
-                }
-                Tag::CodeBlock(block) => {
-                    no_prose += 1;
-                    let CodeBlockKind::Fenced(info) = block else { continue };
-                    let first = line_at(text, span.start);
-                    let last = line_at(text, trimmed.end);
-                    let fence = source.as_bytes()[0] as char;
-                    let body = text[last.clone()].trim_start_matches([' ', '\t', '>']).trim_end();
-                    let closing = (last.start > first.start && body.len() >= 3 && body.chars().all(|c| c == fence))
-                        .then(|| trimmed.end - body.len()..trimmed.end);
-                    let start = (first.end + 1).min(trimmed.end);
-                    let end = if closing.is_some() { (last.start - 1).max(start) } else { trimmed.end.max(start) };
-                    let language = info.split([' ', ',', '{']).next().unwrap_or_default().to_string();
-                    add(trimmed, Kind::Fence { language, code: start..end, closing });
-                }
-                Tag::HtmlBlock => { no_prose += 1; tags.push(span) }
-                Tag::Item => {
-                    let digits = source.len() - source.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-                    let marker = span.start..span.start + digits + 1;
-                    add(trimmed, Kind::Item { marker, ordered: digits > 0, task: None });
-                }
-                Tag::Table(align) => {
-                    no_prose += 1;
-                    let lines = lines_in(text, &trimmed);
-                    let line = lines.get(1).cloned().unwrap_or(trimmed.clone());
-                    let body = text[line.clone()].trim_start_matches([' ', '\t', '>']);
-                    let divider = line.end - body.len()..line.end - body.len() + body.trim_end().len();
-                    add(trimmed, Kind::Table { align, divider, rows: vec![] });
-                }
-                Tag::TableHead | Tag::TableRow => {
-                    if let Some(Kind::Table { rows, .. }) = out.iter_mut().rev().map(|e| &mut e.kind).find(|k| matches!(k, Kind::Table { .. })) {
-                        let end = line_at(text, span.start).end;
-                        rows.push(Row { span: span.start..span.start + text[span.start..end].trim_end().len(), cells: vec![] });
-                    }
-                }
-                Tag::TableCell => {
-                    if let Some(Kind::Table { rows, .. }) = out.iter_mut().rev().map(|e| &mut e.kind).find(|k| matches!(k, Kind::Table { .. }))
-                        && let Some(row) = rows.last_mut() {
-                        let lead = source.len() - source.trim_start_matches([' ', '\t', '|']).len();
-                        let body = source[lead..].trim_end_matches([' ', '\t']);
-                        let body = if body.ends_with("\\|") { body } else { body.trim_end_matches('|').trim_end() };
-                        row.cells.push(span.start + lead..span.start + lead + body.len());
-                    }
-                }
-                _ => {}
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::HtmlBlock | TagEnd::Table => no_prose -= 1,
-                TagEnd::BlockQuote(_) => quotes -= 1,
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => { open.pop(); }
-                TagEnd::Link | TagEnd::Image => {
-                    let Some((i, inside)) = open.pop() else { continue };
-                    let shift = if tag == TagEnd::Image { 2 } else { 1 };
-                    let inside = if inside.start < inside.end { inside } else { span.start + shift..span.start + shift };
-                    match out.get_mut(i).map(|e| &mut e.kind) {
-                        Some(Kind::Link { text: label, .. }) if label.start == span.start => *label = inside,
-                        Some(Kind::Image { alt, .. }) => *alt = text[inside].to_string(),
-                        _ => {}
-                    }
-                }
-                _ => {}
-            },
-            Event::TaskListMarker(checked) => {
-                if let Some(Kind::Item { task, .. }) = out.iter_mut().rev().map(|e| &mut e.kind).find(|k| matches!(k, Kind::Item { .. })) {
-                    *task = Some((span, checked));
-                }
-            }
-            Event::Code(_) => {
-                let ticks = source.len() - source.trim_start_matches('`').len();
-                let inner = span.start + ticks..span.end - ticks;
-                let shown = &text[inner.clone()];
-                let prefix = CODE_PREFIXES.iter().find(|p| shown.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))).map_or(0, |p| p.len());
-                add(span, Kind::Code { text: inner.clone(), code: inner.start + prefix..inner.end });
-            }
-            Event::InlineHtml(_) => tags.push(span),
-            Event::Rule => { add(trimmed, Kind::Rule); }
-            Event::Text(_) if open.is_empty() && no_prose_allows_links(no_prose, &out) => {
-                let mut at = span.start.max(url_end);
-                while at < span.end && let Some(found) = text[at..span.end].find("http") {
-                    let start = at + found;
-                    at = start + 4;
-                    if text[..start].ends_with(|c: char| c.is_alphanumeric()) { continue }
-                    // Pulldown cuts text at symbols such as `_`, so read the address from the document itself.
-                    let Some(url) = bare_url(&text[start..line_at(text, start).end]) else { continue };
-                    url_end = start + url.len();
-                    at = url_end;
-                    out.push(Element { span: start..url_end, kind: Kind::Link { text: start..url_end, url: url.to_string(), note: false } });
-                }
-            }
+            Event::Start(tag) => self.start(tag, span, trimmed),
+            Event::End(tag) => self.end(tag, span),
+            Event::TaskListMarker(checked) => self.task(span, checked),
+            Event::Code(_) => { self.add(span.clone(), code(text, span)); }
+            Event::InlineHtml(_) => self.tags.push(span),
+            Event::Rule => { self.add(trimmed, Kind::Rule); }
+            Event::Text(_) if self.open.is_empty() && no_prose_allows_links(self.no_prose, &self.out) => self.bare_links(span),
             _ => {}
         }
     }
-    if let Some(Run { span, solid, hard_break }) = run { out.push(Element { span, kind: Kind::Prose { solid, hard_break } }) }
-    out.extend(html(text, &tags));
-    out
+
+    /// Gathers inline events into runs of prose, and widens the innermost open inline element around them.
+    fn follow(&mut self, event: &Event, span: &Span) {
+        let inline = is_inline(event);
+        if inline && self.no_prose == 0 {
+            let run = self.run.get_or_insert_with(|| Run { span: span.clone(), solid: vec![], hard_break: false });
+            run.span.end = run.span.end.max(span.end);
+            run.hard_break |= *event == Event::HardBreak;
+            if self.open.is_empty() && !matches!(event, Event::Text(_) | Event::SoftBreak | Event::HardBreak | Event::End(_)) { run.solid.push(span.clone()) }
+        } else if !inline {
+            self.end_run();
+        }
+        if inline && !matches!(event, Event::End(_)) && let Some((_, inside)) = self.open.last_mut() {
+            inside.start = inside.start.min(span.start);
+            inside.end = inside.end.max(span.end);
+        }
+    }
+
+    fn end_run(&mut self) {
+        if let Some(Run { span, solid, hard_break }) = self.run.take() { self.out.push(Element { span, kind: Kind::Prose { solid, hard_break } }) }
+    }
+
+    /// Adds an inline element, if any, and opens it so that its children can mark where its symbols stop.
+    fn open_inline(&mut self, span: Span, kind: Option<Kind>) {
+        let i = kind.map_or(usize::MAX, |kind| self.add(span.clone(), kind));
+        self.open.push((i, span.end..span.start));
+    }
+
+    fn start(&mut self, tag: Tag, span: Span, trimmed: Span) {
+        let text = self.text;
+        let source = &text[span.clone()];
+        match tag {
+            Tag::Heading { level, .. } => {
+                self.no_prose += 1;
+                self.add(trimmed.clone(), Kind::Heading { level: level as u8, text: heading_text(text, &span, &trimmed) });
+            }
+            Tag::Emphasis => self.open_inline(span.clone(), Some(Kind::Italic { text: span.start + 1..span.end - 1 })),
+            Tag::Strong => self.open_inline(span.clone(), Some(Kind::Bold { text: span.start + 2..span.end - 2 })),
+            Tag::Strikethrough => {
+                let n = if source.starts_with("~~") { 2 } else { 1 };
+                self.open_inline(span.clone(), Some(Kind::Strike { text: span.start + n..span.end - n }));
+            }
+            Tag::Link { link_type, dest_url, .. } => self.open_inline(span.clone(), link_kind(text, link_type, &dest_url, &span)),
+            Tag::Image { link_type, dest_url, .. } => {
+                let kind = (link_type == LinkType::Inline).then(|| Kind::Image { url: dest_url.to_string(), alt: String::new(), room: Room::Small });
+                self.open_inline(span, kind);
+            }
+            Tag::BlockQuote(_) => {
+                self.quotes += 1;
+                self.add(trimmed, Kind::Quote { callout: callout(text, span.start), depth: self.quotes });
+            }
+            Tag::CodeBlock(block) => {
+                self.no_prose += 1;
+                let CodeBlockKind::Fenced(info) = block else { return };
+                self.add(trimmed.clone(), fence(text, &info, &span, trimmed));
+            }
+            Tag::HtmlBlock => { self.no_prose += 1; self.tags.push(span) }
+            Tag::Item => {
+                let digits = source.len() - source.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let marker = span.start..span.start + digits + 1;
+                self.add(trimmed, Kind::Item { marker, ordered: digits > 0, task: None });
+            }
+            Tag::Table(align) => {
+                self.no_prose += 1;
+                self.add(trimmed.clone(), table(text, align, &trimmed));
+            }
+            Tag::TableHead | Tag::TableRow => self.row(span),
+            Tag::TableCell => self.cell(span),
+            _ => {}
+        }
+    }
+
+    /// The rows of the latest table.
+    fn rows(&mut self) -> Option<&mut Vec<Row>> {
+        let Some(Kind::Table { rows, .. }) = self.out.iter_mut().rev().map(|e| &mut e.kind).find(|k| matches!(k, Kind::Table { .. })) else { return None };
+        Some(rows)
+    }
+
+    fn row(&mut self, span: Span) {
+        let text = self.text;
+        let Some(rows) = self.rows() else { return };
+        let end = line_at(text, span.start).end;
+        rows.push(Row { span: span.start..span.start + text[span.start..end].trim_end().len(), cells: vec![] });
+    }
+
+    fn cell(&mut self, span: Span) {
+        let text = self.text;
+        let source = &text[span.clone()];
+        let Some(row) = self.rows().and_then(|rows| rows.last_mut()) else { return };
+        let lead = source.len() - source.trim_start_matches([' ', '\t', '|']).len();
+        let body = source[lead..].trim_end_matches([' ', '\t']);
+        let body = if body.ends_with("\\|") { body } else { body.trim_end_matches('|').trim_end() };
+        row.cells.push(span.start + lead..span.start + lead + body.len());
+    }
+
+    fn task(&mut self, span: Span, checked: bool) {
+        if let Some(Kind::Item { task, .. }) = self.out.iter_mut().rev().map(|e| &mut e.kind).find(|k| matches!(k, Kind::Item { .. })) {
+            *task = Some((span, checked));
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd, span: Span) {
+        match tag {
+            TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::HtmlBlock | TagEnd::Table => self.no_prose -= 1,
+            TagEnd::BlockQuote(_) => self.quotes -= 1,
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => { self.open.pop(); }
+            TagEnd::Link | TagEnd::Image => self.close_link(tag == TagEnd::Image, span),
+            _ => {}
+        }
+    }
+
+    /// Gives a link its label and a picture its alternative text, from the children found inside them.
+    fn close_link(&mut self, image: bool, span: Span) {
+        let Some((i, inside)) = self.open.pop() else { return };
+        let shift = if image { 2 } else { 1 };
+        let inside = if inside.start < inside.end { inside } else { span.start + shift..span.start + shift };
+        match self.out.get_mut(i).map(|e| &mut e.kind) {
+            Some(Kind::Link { text: label, .. }) if label.start == span.start => *label = inside,
+            Some(Kind::Image { alt, .. }) => *alt = self.text[inside].to_string(),
+            _ => {}
+        }
+    }
+
+    /// Web addresses written out in running text.
+    fn bare_links(&mut self, span: Span) {
+        let text = self.text;
+        let mut at = span.start.max(self.url_end);
+        while at < span.end && let Some(found) = text[at..span.end].find("http") {
+            let start = at + found;
+            at = start + 4;
+            if text[..start].ends_with(|c: char| c.is_alphanumeric()) { continue }
+            // Pulldown cuts text at symbols such as `_`, so read the address from the document itself.
+            let Some(url) = bare_url(&text[start..line_at(text, start).end]) else { continue };
+            self.url_end = start + url.len();
+            at = self.url_end;
+            self.out.push(Element { span: start..self.url_end, kind: Kind::Link { text: start..self.url_end, url: url.to_string(), note: false } });
+        }
+    }
 }
 
 /// Headings and tables hold no prose to reflow, but their addresses are still links; code and HTML hold neither.

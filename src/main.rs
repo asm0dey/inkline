@@ -19,7 +19,7 @@ enum Kind { Markdown, AsciiDoc, Plain }
 
 impl Kind {
     fn of(name: &str) -> Self {
-        match Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("md").to_lowercase().as_str() {
+        match Path::new(name).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("md").to_lowercase().as_str() {
             "adoc" | "asciidoc" | "asc" => Kind::AsciiDoc,
             "txt" | "text" => Kind::Plain,
             _ => Kind::Markdown,
@@ -354,20 +354,7 @@ impl App {
             if files.clicked() { chosen = Some(Command::Files) }
             ui.separator();
             let room = (ui.available_width() - 210.0).max(80.0);
-            ScrollArea::horizontal().max_width(room).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (index, doc) in self.docs.iter().enumerate() {
-                    let tab = ui.selectable_label(index == self.active, &doc.name);
-                    if index == self.active && self.focus { tab.scroll_to_me(None) }
-                    if tab.clicked() { open = Some(index) }
-                    if tab.middle_clicked() { close = Some(index) }
-                    let words = if doc.dirty() { format!("Close {} (not saved)", doc.name) } else { format!("Close {}", doc.name) };
-                    let cross = ui.add(Button::new(if doc.dirty() { "•" } else { "×" }).frame(false).min_size(vec2(20.0, 24.0))).on_hover_text(&words);
-                    cross.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &words));
-                    if cross.clicked() { close = Some(index) }
-                    ui.add_space(6.0);
-                }
-            }));
+            ScrollArea::horizontal().max_width(room).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal_centered(|ui| self.tabs(ui, &mut open, &mut close)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() { chosen = Some(Command::Settings) }
                 if ui.button("Commands").on_hover_text(hint(ui.ctx(), Command::Palette)).clicked() { chosen = Some(Command::Palette) }
@@ -376,6 +363,22 @@ impl App {
         if let Some(index) = open.or(close) { self.go(index) }
         if close.is_some() { chosen = Some(Command::Close) }
         chosen
+    }
+
+    /// One tab for each document, with its close button; notes which tab was clicked and which closed.
+    fn tabs(&self, ui: &mut Ui, open: &mut Option<usize>, close: &mut Option<usize>) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (index, doc) in self.docs.iter().enumerate() {
+            let tab = ui.selectable_label(index == self.active, &doc.name);
+            if index == self.active && self.focus { tab.scroll_to_me(None) }
+            if tab.clicked() { *open = Some(index) }
+            if tab.middle_clicked() { *close = Some(index) }
+            let words = if doc.dirty() { format!("Close {} (not saved)", doc.name) } else { format!("Close {}", doc.name) };
+            let cross = ui.add(Button::new(if doc.dirty() { "•" } else { "×" }).frame(false).min_size(vec2(20.0, 24.0))).on_hover_text(&words);
+            cross.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &words));
+            if cross.clicked() { *close = Some(index) }
+            ui.add_space(6.0);
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) -> Option<Command> {
@@ -404,31 +407,7 @@ impl App {
         let Some(search) = &mut self.search else { return };
         let page = &mut self.docs[self.active].page;
         let found = matches(&page.text, &search.text);
-        let mut step = 0_isize;
-        let mut close = false;
-        ui.horizontal_wrapped(|ui| {
-            let field = ui.add(TextEdit::singleline(&mut search.text).hint_text("Find").desired_width(200.0));
-            if std::mem::take(&mut search.focus) { field.request_focus() }
-            if field.changed() { search.at = 0; step = 1 }
-            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 }; field.request_focus() }
-            let words = if search.text.is_empty() { String::new() } else if found.is_empty() { "Nothing found".into() } else { format!("{} of {}", search.at.clamp(1, found.len()), found.len()) };
-            ui.add_sized([90.0, 20.0], egui::Label::new(RichText::new(words).color(p.soft)));
-            if ui.button("Previous").clicked() { step = -1 }
-            if ui.button("Next").clicked() { step = 1 }
-            ui.add_space(8.0);
-            ui.add(TextEdit::singleline(&mut search.with).hint_text("Replace with").desired_width(160.0));
-            if ui.add_enabled(!found.is_empty(), Button::new("Replace")).clicked() && let Some(span) = found.get(search.at.max(1) - 1) {
-                let next = apply(&page.text, &[(span.clone(), search.with.clone())]);
-                page.replace(next);
-                page.select(span.start..span.start + search.with.len());
-            }
-            if ui.add_enabled(!found.is_empty(), Button::new("Replace all")).clicked() {
-                let edits: Vec<_> = found.iter().map(|span| (span.clone(), search.with.clone())).collect();
-                let next = apply(&page.text, &edits);
-                page.replace(next);
-            }
-            if ui.button("Done").clicked() { close = true }
-        });
+        let (step, close) = ui.horizontal_wrapped(|ui| find_bar(ui, p, search, page, &found)).inner;
         // The text may have changed since the list was made at the top.
         let found = matches(&page.text, &search.text);
         if step != 0 && !found.is_empty() {
@@ -448,20 +427,14 @@ impl App {
             Ask::Unsaved(..) => (format!("Save changes to {name}?"), "If you don't save, your changes are lost.", ["Save", "Don't save"]),
             Ask::Changed(..) => (format!("{name} changed outside {APP}"), "Another program saved this file after you opened it.", ["Keep my version", "Use the other version"]),
         };
+        let (unsaved, page) = (matches!(ask, Ask::Unsaved(..)), self.docs[self.active].page.id);
         let mut answer = None;
         let modal = Modal::new(Id::unique("question")).frame(sheet(p)).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading(title);
             ui.label(RichText::new(detail).color(p.soft));
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                for (index, words) in answers.into_iter().enumerate() {
-                    let button = ui.add(if index == 0 { Button::new(RichText::new(words).color(p.page)).fill(p.accent) } else { Button::new(words) });
-                    if index == 0 && matches!(ask, Ask::Unsaved(..)) && ui.memory(|m| m.focused().is_none_or(|f| f == self.docs[self.active].page.id)) { button.request_focus() }
-                    if button.clicked() { answer = Some(index) }
-                }
-                if ui.button("Cancel").clicked() { answer = Some(2) }
-            });
+            answer = ui.horizontal(|ui| answer_buttons(ui, p, answers, unsaved, page)).inner;
         });
         let Some(answer) = answer.or(modal.should_close().then_some(2)) else { return };
         self.ask = None;
@@ -501,21 +474,7 @@ impl App {
 
     fn settings_window(&mut self, ctx: &Context, frame: &eframe::Frame, p: &Palette) {
         if !self.settings_open { return }
-        let s = &mut self.settings;
         let (mut done, mut add, mut remove) = (false, false, None);
-        let mut looks = vec![(Look::System, "Same as the computer"), (Look::Light, "Light"), (Look::Paper, "Calliope Paper"), (Look::Dark, "Dark")];
-        looks.extend(self.themes.iter().map(|t| (Look::Own(t.name.clone()), t.name.as_str())));
-        let row = |ui: &mut Ui, label: &str, hint: &str, control: &mut dyn FnMut(&mut Ui) -> egui::Response| {
-            ui.columns_const(|[left, right]| {
-                let words = left.vertical(|ui| {
-                    let words = ui.label(label);
-                    if !hint.is_empty() { ui.label(RichText::new(hint).small().color(p.soft)); }
-                    words
-                }).inner;
-                right.with_layout(Layout::right_to_left(Align::Min), |ui| control(ui).labelled_by(words.id));
-            });
-            ui.add_space(4.0);
-        };
         let modal = Modal::new(Id::unique("settings")).frame(sheet(p)).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.horizontal(|ui| {
@@ -525,33 +484,7 @@ impl App {
             ui.separator();
             let room = (ctx.content_rect().height() - 160.0).clamp(160.0, 620.0);
             ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| egui::Frame::new().inner_margin(egui::Margin { right: 18, left: 2, ..Default::default() }).show(ui, |ui| {
-                let title = |ui: &mut Ui, words: &str| { ui.add_space(10.0); ui.label(RichText::new(words).strong().color(p.accent)); };
-                title(ui, "Look");
-                row(ui, "Colours", "", &mut |ui| choice(ui, "colours", &mut s.look, &looks));
-                row(ui, "Your themes", "Any VS Code colour theme file works here.", &mut |ui| { let button = ui.button("Add a theme…"); add |= button.clicked(); button });
-                for theme in &self.themes {
-                    ui.horizontal(|ui| {
-                        let (swatch, _) = ui.allocate_exact_size(vec2(30.0, 18.0), egui::Sense::hover());
-                        ui.painter().rect(swatch, 4.0, theme.palette.page, egui::Stroke::new(1.0, p.soft), egui::StrokeKind::Inside);
-                        for (at, colour) in [theme.palette.ink, theme.palette.accent, theme.palette.string].into_iter().enumerate() { ui.painter().circle_filled(swatch.left_center() + vec2(8.0 + at as f32 * 7.0, 0.0), 2.5, colour); }
-                        ui.label(&theme.name);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| if self.removing.as_ref() == Some(&theme.name) {
-                            if ui.button("Keep").clicked() { self.removing = None }
-                            if ui.button(RichText::new("Delete its file").color(p.caution)).clicked() { remove = Some(theme.clone()) }
-                        } else if ui.button("Remove").clicked() { self.removing = Some(theme.name.clone()) });
-                    });
-                }
-                ui.add_space(4.0);
-                let fonts: Vec<(Option<String>, &str)> = std::iter::once((None, "IBM Plex Mono (built in)")).chain(theme::system_fonts().iter().map(|n| (Some(n.clone()), n.as_str()))).collect();
-                row(ui, "Font", "Any font on this computer. Tables line up best in fonts whose letters all have one width.", &mut |ui| choice(ui, "font", &mut s.font, &fonts));
-                row(ui, "Text size", "", &mut |ui| ui.add(Slider::new(&mut s.font_size, SIZES).integer()));
-                row(ui, "Live rendering", "Off shows the plain Markdown.", &mut |ui| switch(ui, &mut s.enabled));
-                row(ui, "Strength of faint symbols", "How visible symbols are on the line you are editing.", &mut |ui| ui.add(Slider::new(&mut s.ghost_opacity, 0.0..=1.0).step_by(0.05)));
-                title(ui, "Show formatted");
-                for (get, label, hint) in FORMATTED { row(ui, label, hint, &mut |ui| switch(ui, get(s))) }
-                title(ui, "Tables, pictures and diagrams");
-                for (get, label, hint) in EXTRAS { row(ui, label, hint, &mut |ui| switch(ui, get(s))) }
-                row(ui, "Draw diagrams as", "", &mut |ui| choice(ui, "diagrams", &mut s.diagram_style, &[(DiagramStyle::Auto, "Pictures if possible"), (DiagramStyle::Picture, "Pictures"), (DiagramStyle::Text, "Text")]));
+                settings_page(ui, p, &mut self.settings, &self.themes, &mut self.removing, &mut add, &mut remove);
             }));
         });
         if done || modal.should_close() { self.settings_open = false; self.removing = None; self.focus = true }
@@ -568,6 +501,69 @@ impl App {
             self.refresh();
         }
     }
+
+    /// Takes in what the file windows answered.
+    fn answered(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        while let Ok(reply) = self.replies.1.try_recv() {
+            match reply {
+                Reply::Open(paths) => for path in paths { self.open(ctx, &path) },
+                Reply::Themes(paths) => for path in paths { self.add_theme(ctx, &path) },
+                Reply::Folder(path) => self.open_folder(path),
+                Reply::SaveAs(id, path, then) => self.write(ctx, frame, id, path, then),
+            }
+        }
+    }
+
+    /// The document itself, in a column down the middle. Gives the link that was clicked, if any.
+    fn document(&mut self, ui: &mut Ui, ctx: &Context, p: &Palette) -> Option<Link> {
+        let mut link = None;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| {
+            let size = if self.presenting { self.settings.font_size.max(26.0) } else { self.settings.font_size };
+            let doc = &mut self.docs[self.active];
+            let found = self.search.as_ref().map(|s| matches(&doc.page.text, &s.text)).unwrap_or_default();
+            if std::mem::take(&mut self.focus) && self.ask.is_none() { ctx.memory_mut(|m| m.request_focus(doc.page.id)) }
+            ScrollArea::vertical().id_salt(doc.id).auto_shrink(false).show(ui, |ui| {
+                let side = if self.presenting { 24.0 } else { 64.0 };
+                let width = column(size, ui.available_width() - side - 28.0);
+                let left = ((ui.available_width() - width) / 2.0).max(side).floor();
+                let height = ui.available_height();
+                ui.add_space(24.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(left);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        let folder = doc.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
+                        link = doc.page.show(ui, &Setup {
+                            settings: &self.settings, palette: p, size, width, height: (height - 100.0).max(100.0), markdown: doc.kind == Kind::Markdown,
+                            numbers: !self.presenting, folder, found: &found,
+                        });
+                    });
+                });
+                ui.add_space(60.0);
+            });
+        });
+        link
+    }
+
+    /// The short message at the bottom, until its time is up.
+    fn show_toast(&mut self, ctx: &Context, p: &Palette) {
+        let Some((words, until)) = &self.toast else { return };
+        let left = until - ctx.input(|i| i.time);
+        if left <= 0.0 { self.toast = None } else {
+            egui::Area::new(Id::unique(("toast", words))).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).interactable(false).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(p.ink).inner_margin(10).show(ui, |ui| ui.label(RichText::new(words).color(p.page)));
+            });
+            ctx.request_repaint_after_secs(left as f32);
+        }
+    }
+
+    /// Names the window after the document, telling the system only when that changes.
+    fn retitle(&mut self, ctx: &Context) {
+        let doc = &self.docs[self.active];
+        let title = format!("{}{}{} – {APP}", if self.presenting { "[PRESENTING] " } else { "" }, doc.name, if doc.dirty() { " •" } else { "" });
+        if title != self.title { ctx.send_viewport_cmd(ViewportCommand::Title(title.clone())); self.title = title }
+    }
 }
 
 impl eframe::App for App {
@@ -577,14 +573,7 @@ impl eframe::App for App {
         if self.painted != Some(p) { p.apply(&ctx); self.painted = Some(p) }
         if self.font.as_ref() != Some(&self.settings.font) { install_fonts(&ctx, self.settings.font.as_deref()); self.font = Some(self.settings.font.clone()) }
 
-        while let Ok(reply) = self.replies.1.try_recv() {
-            match reply {
-                Reply::Open(paths) => for path in paths { self.open(&ctx, &path) },
-                Reply::Themes(paths) => for path in paths { self.add_theme(&ctx, &path) },
-                Reply::Folder(path) => self.open_folder(path),
-                Reply::SaveAs(id, path, then) => self.write(&ctx, frame, id, path, then),
-            }
-        }
+        self.answered(&ctx, frame);
         let (focused, dropped, closing) = ctx.input(|i| (
             i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))),
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
@@ -613,53 +602,15 @@ impl eframe::App for App {
         }
         if self.search.is_some() { Panel::top("find").frame(bar).show(ui, |ui| self.finder(ui, &p)); }
 
-        let mut link = None;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| {
-            let size = if self.presenting { self.settings.font_size.max(26.0) } else { self.settings.font_size };
-            let doc = &mut self.docs[self.active];
-            let found = self.search.as_ref().map(|s| matches(&doc.page.text, &s.text)).unwrap_or_default();
-            if std::mem::take(&mut self.focus) && self.ask.is_none() { ctx.memory_mut(|m| m.request_focus(doc.page.id)) }
-            ScrollArea::vertical().id_salt(doc.id).auto_shrink(false).show(ui, |ui| {
-                let side = if self.presenting { 24.0 } else { 64.0 };
-                let width = column(size, ui.available_width() - side - 28.0);
-                let left = ((ui.available_width() - width) / 2.0).max(side).floor();
-                let height = ui.available_height();
-                ui.add_space(24.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(left);
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        let folder = doc.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
-                        link = doc.page.show(ui, &Setup {
-                            settings: &self.settings, palette: &p, size, width, height: (height - 100.0).max(100.0), markdown: doc.kind == Kind::Markdown,
-                            numbers: !self.presenting, folder, found: &found,
-                        });
-                    });
-                });
-                ui.add_space(60.0);
-            });
-        });
-        if let Some(link) = link { self.follow(&ctx, &link) }
+        if let Some(link) = self.document(ui, &ctx, &p) { self.follow(&ctx, &link) }
 
         self.settings_window(&ctx, frame, &p);
         command = self.command_list(&ctx, &p).or(command);
         self.question(&ctx, frame, &p);
         if let Some(command) = command { self.run(&ctx, frame, command) }
 
-        if let Some((words, until)) = &self.toast {
-            let left = until - ctx.input(|i| i.time);
-            if left <= 0.0 { self.toast = None } else {
-                egui::Area::new(Id::unique(("toast", words))).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).interactable(false).show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).fill(p.ink).inner_margin(10).show(ui, |ui| ui.label(RichText::new(words).color(p.page)));
-                });
-                ctx.request_repaint_after_secs(left as f32);
-            }
-        }
-
-        let doc = &self.docs[self.active];
-        let title = format!("{}{}{} – {APP}", if self.presenting { "[PRESENTING] " } else { "" }, doc.name, if doc.dirty() { " •" } else { "" });
-        if title != self.title { ctx.send_viewport_cmd(ViewportCommand::Title(title.clone())); self.title = title }
+        self.show_toast(&ctx, &p);
+        self.retitle(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) { eframe::set_value(storage, "settings", &self.settings) }
@@ -677,6 +628,93 @@ fn reload(doc: &mut Doc) -> bool {
     doc.page.replace(text.clone());
     doc.saved = text;
     true
+}
+
+/// The find and replace row. Gives how far to move through what was found, and whether Done was clicked.
+fn find_bar(ui: &mut Ui, p: &Palette, search: &mut Search, page: &mut Page, found: &[Span]) -> (isize, bool) {
+    let mut step = 0_isize;
+    let field = ui.add(TextEdit::singleline(&mut search.text).hint_text("Find").desired_width(200.0));
+    if std::mem::take(&mut search.focus) { field.request_focus() }
+    if field.changed() { search.at = 0; step = 1 }
+    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 }; field.request_focus() }
+    let words = if search.text.is_empty() { String::new() } else if found.is_empty() { "Nothing found".into() } else { format!("{} of {}", search.at.clamp(1, found.len()), found.len()) };
+    ui.add_sized([90.0, 20.0], egui::Label::new(RichText::new(words).color(p.soft)));
+    if ui.button("Previous").clicked() { step = -1 }
+    if ui.button("Next").clicked() { step = 1 }
+    ui.add_space(8.0);
+    ui.add(TextEdit::singleline(&mut search.with).hint_text("Replace with").desired_width(160.0));
+    if ui.add_enabled(!found.is_empty(), Button::new("Replace")).clicked() && let Some(span) = found.get(search.at.max(1) - 1) {
+        let next = apply(&page.text, &[(span.clone(), search.with.clone())]);
+        page.replace(next);
+        page.select(span.start..span.start + search.with.len());
+    }
+    if ui.add_enabled(!found.is_empty(), Button::new("Replace all")).clicked() {
+        let edits: Vec<_> = found.iter().map(|span| (span.clone(), search.with.clone())).collect();
+        let next = apply(&page.text, &edits);
+        page.replace(next);
+    }
+    (step, ui.button("Done").clicked())
+}
+
+/// The answers to a question, then Cancel as answer 2. The first answer to unsaved changes takes the keyboard, unless something besides the page has it.
+fn answer_buttons(ui: &mut Ui, p: &Palette, answers: [&str; 2], unsaved: bool, page: Id) -> Option<usize> {
+    let mut answer = None;
+    for (index, words) in answers.into_iter().enumerate() {
+        let button = ui.add(if index == 0 { Button::new(RichText::new(words).color(p.page)).fill(p.accent) } else { Button::new(words) });
+        if index == 0 && unsaved && ui.memory(|m| m.focused().is_none_or(|f| f == page)) { button.request_focus() }
+        if button.clicked() { answer = Some(index) }
+    }
+    if ui.button("Cancel").clicked() { answer = Some(2) }
+    answer
+}
+
+/// One setting: its name and hint on the left, what changes it on the right.
+fn row(ui: &mut Ui, p: &Palette, label: &str, hint: &str, control: &mut dyn FnMut(&mut Ui) -> egui::Response) {
+    ui.columns_const(|[left, right]| {
+        let words = left.vertical(|ui| {
+            let words = ui.label(label);
+            if !hint.is_empty() { ui.label(RichText::new(hint).small().color(p.soft)); }
+            words
+        }).inner;
+        right.with_layout(Layout::right_to_left(Align::Min), |ui| control(ui).labelled_by(words.id));
+    });
+    ui.add_space(4.0);
+}
+
+/// Everything in Settings below its heading.
+fn settings_page(ui: &mut Ui, p: &Palette, s: &mut Settings, themes: &[Theme], removing: &mut Option<String>, add: &mut bool, remove: &mut Option<Theme>) {
+    let mut looks = vec![(Look::System, "Same as the computer"), (Look::Light, "Light"), (Look::Paper, "Calliope Paper"), (Look::Dark, "Dark")];
+    looks.extend(themes.iter().map(|t| (Look::Own(t.name.clone()), t.name.as_str())));
+    let title = |ui: &mut Ui, words: &str| { ui.add_space(10.0); ui.label(RichText::new(words).strong().color(p.accent)); };
+    title(ui, "Look");
+    row(ui, p, "Colours", "", &mut |ui| choice(ui, "colours", &mut s.look, &looks));
+    row(ui, p, "Your themes", "Any VS Code colour theme file works here.", &mut |ui| { let button = ui.button("Add a theme…"); *add |= button.clicked(); button });
+    for theme in themes { theme_row(ui, p, theme, removing, remove) }
+    ui.add_space(4.0);
+    let fonts: Vec<(Option<String>, &str)> = std::iter::once((None, "IBM Plex Mono (built in)")).chain(theme::system_fonts().iter().map(|n| (Some(n.clone()), n.as_str()))).collect();
+    row(ui, p, "Font", "Any font on this computer. Tables line up best in fonts whose letters all have one width.", &mut |ui| choice(ui, "font", &mut s.font, &fonts));
+    row(ui, p, "Text size", "", &mut |ui| ui.add(Slider::new(&mut s.font_size, SIZES).integer()));
+    row(ui, p, "Live rendering", "Off shows the plain Markdown.", &mut |ui| switch(ui, &mut s.enabled));
+    row(ui, p, "Strength of faint symbols", "How visible symbols are on the line you are editing.", &mut |ui| ui.add(Slider::new(&mut s.ghost_opacity, 0.0..=1.0).step_by(0.05)));
+    title(ui, "Show formatted");
+    for (get, label, hint) in FORMATTED { row(ui, p, label, hint, &mut |ui| switch(ui, get(s))) }
+    title(ui, "Tables, pictures and diagrams");
+    for (get, label, hint) in EXTRAS { row(ui, p, label, hint, &mut |ui| switch(ui, get(s))) }
+    row(ui, p, "Draw diagrams as", "", &mut |ui| choice(ui, "diagrams", &mut s.diagram_style, &[(DiagramStyle::Auto, "Pictures if possible"), (DiagramStyle::Picture, "Pictures"), (DiagramStyle::Text, "Text")]));
+}
+
+/// One of the person's themes: a swatch of its colours, its name, and a way to remove it that asks first.
+fn theme_row(ui: &mut Ui, p: &Palette, theme: &Theme, removing: &mut Option<String>, remove: &mut Option<Theme>) {
+    ui.horizontal(|ui| {
+        let (swatch, _) = ui.allocate_exact_size(vec2(30.0, 18.0), egui::Sense::hover());
+        ui.painter().rect(swatch, 4.0, theme.palette.page, egui::Stroke::new(1.0, p.soft), egui::StrokeKind::Inside);
+        for (at, colour) in [theme.palette.ink, theme.palette.accent, theme.palette.string].into_iter().enumerate() { ui.painter().circle_filled(swatch.left_center() + vec2(8.0 + at as f32 * 7.0, 0.0), 2.5, colour); }
+        ui.label(&theme.name);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| if removing.as_ref() == Some(&theme.name) {
+            if ui.button("Keep").clicked() { *removing = None }
+            if ui.button(RichText::new("Delete its file").color(p.caution)).clicked() { *remove = Some(theme.clone()) }
+        } else if ui.button("Remove").clicked() { *removing = Some(theme.name.clone()) });
+    });
 }
 
 fn themes_folder() -> Option<PathBuf> { eframe::storage_dir("inkline").map(|d| d.join("themes")) }
