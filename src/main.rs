@@ -664,6 +664,7 @@ impl eframe::App for App {
             match check.frame {
                 12..=14 => raw.events.push(key(Key::ArrowDown)),
                 24 => raw.events.push(egui::Event::Text("Typed by the self-test. ".into())),
+                50 => raw.events.push(egui::Event::WindowFocused(false)),
                 _ => {}
             }
         }
@@ -792,6 +793,11 @@ impl App {
         let Some(check) = &mut self.check else { return };
         ctx.request_repaint();
         check.frame += 1;
+        if check.self_test.is_some() && (45..=53).contains(&check.frame) {
+            let frame = check.frame;
+            if let Some((step, passed, detail)) = self.check_files(ctx, frame) && let Some(check) = &mut self.check { check.step(step, passed, detail) }
+            return;
+        }
         let page = &self.docs[self.active].page;
         if check.self_test.is_some() {
             match check.frame {
@@ -810,7 +816,7 @@ impl App {
                     let used = ctx.fonts(|f| f.definitions().families.get(&theme::writing(false, false)).and_then(|v| v.first().cloned()));
                     check.step("font", used.as_deref() == Some("chosen-mono"), format!("chose {name} in Settings; the page now writes with {}", used.unwrap_or_default()));
                 },
-                45 => {
+                55 => {
                     let hud = !self.title.is_empty() && !self.docs.is_empty();
                     check.step("hud", hud, format!("window title \"{}\", {} document tab(s), status line with line and words drawn", self.title, self.docs.len()));
                     let out = serde_json::json!({ "version": 1, "steps": check.steps });
@@ -828,6 +834,45 @@ impl App {
                 if !matches!(saved, Some(Ok(()))) { eprintln!("couldn't save {}", path.display()); std::process::exit(1) }
                 std::process::exit(0);
             });
+        }
+    }
+}
+
+impl App {
+    /// Self-test of a file another program changes: a clean copy takes the change in, a changed copy asks which version wins.
+    fn check_files(&mut self, ctx: &Context, frame: u32) -> Option<(&'static str, bool, String)> {
+        let path = std::env::temp_dir().join(format!("inkline-self-test-{}.md", std::process::id()));
+        // Later modification times, so that the change shows even on file systems that count whole seconds.
+        let rewrite = |text: &str, ahead: u64| fs::write(&path, text).and_then(|()| fs::File::options().write(true).open(&path)?.set_modified(SystemTime::now() + std::time::Duration::from_secs(ahead)));
+        match frame {
+            45 => { fs::write(&path, "one\n").ok()?; self.open(ctx, &path); None }
+            46 => { rewrite("two\n", 2).ok()?; self.watched = f64::NEG_INFINITY; None }
+            47 => {
+                let reloaded = self.docs[self.active].page.text == "two\n";
+                if let Some(check) = &mut self.check { check.start = usize::from(reloaded) }
+                self.docs[self.active].page.replace("mine\n".into());
+                rewrite("three\n", 4).ok()?;
+                self.watched = f64::NEG_INFINITY;
+                None
+            }
+            49 => {
+                let reloaded = self.check.as_ref().is_some_and(|c| c.start == 1);
+                let asked = matches!(self.ask, Some(Ask::Changed(..)));
+                // Next, leaving the window saves the changes: the conflict is settled as if the file were in step.
+                self.ask = None;
+                let doc = &mut self.docs[self.active];
+                doc.modified = files::modified(&path);
+                doc.page.replace("autosaved\n".into());
+                Some(("files", reloaded && asked, format!("a file changed on disk was {}reloaded; with unsaved changes here, the question which version wins was {}shown", if reloaded { "" } else { "not " }, if asked { "" } else { "not " })))
+            }
+            53 => {
+                let on_disk = fs::read_to_string(&path).unwrap_or_default();
+                let _ = fs::remove_file(&path);
+                let doc = &mut self.docs[self.active];
+                (doc.path, doc.saved) = (None, doc.page.text.clone());
+                Some(("autosave", on_disk == "autosaved\n", format!("after the window lost focus the file on disk holds {on_disk:?}")))
+            }
+            _ => None,
         }
     }
 }
