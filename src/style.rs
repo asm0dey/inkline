@@ -9,7 +9,7 @@ use eframe::egui::{
 use crate::{
     code,
     diagrams::{self, Drawing},
-    markdown::{Alignment, CalloutKind, Element, Kind, Room, Row, Span, line_at, lines_in, pipes, quote_marks},
+    markdown::{Alignment, Callout, CalloutKind, Element, Kind, Room, Row, Span, line_at, lines_in, pipes, quote_marks},
     settings::Settings,
     theme::{Palette, writing},
 };
@@ -225,296 +225,358 @@ fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment]) ->
     gaps
 }
 
+/// Where each letter of a line lands, in letters, once the columns are lined up.
+fn column(text: &str, gaps: &[(usize, usize)], line: &Span, at: usize) -> usize {
+    text[line.start..at].chars().count() + gaps.iter().filter(|(g, _)| *g >= line.start && *g <= at).map(|(_, n)| n).sum::<usize>()
+}
+
 pub fn style(text: &str, elements: &[Element], view: &View) -> Styled {
     let mut out = Styled::default();
-    let (s, p) = (view.settings, view.palette);
-    for span in view.found { out.ops.push((span.clone(), Op::Tint(p.found))) }
-    if !s.enabled { return out }
+    for span in view.found { out.ops.push((span.clone(), Op::Tint(view.palette.found))) }
+    if !view.settings.enabled { return out }
 
-    let letter = view.size * LETTER;
-    let base = (view.size * LINE).round();
-    let tables: Vec<&Span> = elements.iter().filter(|e| matches!(e.kind, Kind::Table { .. })).map(|e| &e.span).collect();
-    let in_table = |at: usize| tables[..tables.partition_point(|t| t.start <= at)].last().is_some_and(|t| at < t.end);
-    let mut quote_end = 0;
-    // Room taken by quote bars, for every line of a quote. Inner quotes come later and win.
-    let mut quoted: std::collections::BTreeMap<usize, f32> = Default::default();
-
-    // Hidden text inside tables keeps its width so columns stay put.
-    let syntax = |out: &mut Styled, span: Span, seen: Seen| {
-        if span.start >= span.end { return }
-        let op = match seen {
-            Seen::Raw => return,
-            Seen::Ghost => Op::Fade(s.ghost_opacity),
-            Seen::Rendered if in_table(span.start) => Op::Blank,
-            Seen::Rendered => Op::Hide,
-        };
-        out.ops.push((span, op));
-    };
-    // An element whose symbols stand on both sides of its text.
-    let around = |out: &mut Styled, span: &Span, inner: &Span| {
-        let seen = visibility(text, view.cursor, span, Some(inner));
-        syntax(out, span.start..inner.start, seen);
-        syntax(out, inner.end..span.end, seen);
-    };
-
+    let tables = elements.iter().filter(|e| matches!(e.kind, Kind::Table { .. })).map(|e| &e.span).collect();
+    let mut styler = Styler { text, view: *view, letter: view.size * LETTER, base: (view.size * LINE).round(), tables, out, quote_end: 0, quoted: Default::default() };
     for element in elements {
         let span = &element.span;
         match &element.kind {
             Kind::Prose { .. } => {}
+            Kind::Frontmatter => styler.frontmatter(span),
+            Kind::Heading { level, text: title } => styler.heading(span, *level, title),
+            Kind::Bold { text: inner } | Kind::Italic { text: inner } | Kind::Strike { text: inner } => styler.emphasis(element, inner),
+            Kind::Code { text: inner, code } => styler.inline_code(span, inner, code),
+            Kind::Link { text: label, .. } => styler.link(span, label),
+            Kind::Html { text: inner, side } => styler.html(span, inner, *side),
+            Kind::Image { url, alt, room } => styler.image(span, url, alt, room),
+            Kind::Item { marker, ordered, task } => styler.item(marker, *ordered, task),
+            Kind::Quote { callout, depth } => styler.quote(element, callout, *depth),
+            Kind::Rule => styler.rule(span),
+            Kind::Fence { language, code, closing } => styler.fence(span, language, code, closing),
+            Kind::Table { align, divider, rows } => styler.table(span, align, divider, rows),
+        }
+    }
+    styler.finish()
+}
 
-            Kind::Frontmatter => {
-                let content = line_at(text, span.start).end + 1..line_at(text, span.end).start.saturating_sub(1);
-                if s.metadata && visibility(text, view.cursor, span, Some(&content)) != Seen::Raw { out.ops.push((span.clone(), Op::Fade(0.6))) }
-            }
+/// What styling every element reads, and what has been decided so far.
+struct Styler<'a> {
+    text: &'a str,
+    view: View<'a>,
+    letter: f32,
+    base: f32,
+    tables: Vec<&'a Span>,
+    out: Styled,
+    quote_end: usize,
+    /// Room taken by quote bars, for every line of a quote. Inner quotes come later and win.
+    quoted: std::collections::BTreeMap<usize, f32>,
+}
 
-            Kind::Heading { level, text: title } => {
-                if !s.headings { continue }
-                let scale = [1.5, 1.35, 1.2, 1.1, 1.0, 1.0][usize::from(*level - 1)];
-                let room = if *level < 4 { 1.8 } else { LINE };
-                out.ops.extend([(span.clone(), Op::Size(scale)), (span.clone(), Op::Bold), (span.clone(), Op::Colour(p.heading)), (span.clone(), Op::Height((view.size * scale * room).round()))]);
-                if *level == 6 { out.ops.push((span.clone(), Op::Fade(0.85))) }
-                around(&mut out, span, title);
-            }
+impl Styler<'_> {
+    fn in_table(&self, at: usize) -> bool {
+        self.tables[..self.tables.partition_point(|t| t.start <= at)].last().is_some_and(|t| at < t.end)
+    }
 
-            Kind::Bold { text: inner } | Kind::Italic { text: inner } | Kind::Strike { text: inner } => {
-                if !s.emphasis { continue }
-                out.ops.push((inner.clone(), match element.kind { Kind::Bold { .. } => Op::Bold, Kind::Italic { .. } => Op::Italic, _ => Op::Strike }));
-                around(&mut out, span, inner);
-            }
+    /// Hidden text inside tables keeps its width so columns stay put.
+    fn syntax(&mut self, span: Span, seen: Seen) {
+        if span.start >= span.end { return }
+        let op = match seen {
+            Seen::Raw => return,
+            Seen::Ghost => Op::Fade(self.view.settings.ghost_opacity),
+            Seen::Rendered if self.in_table(span.start) => Op::Blank,
+            Seen::Rendered => Op::Hide,
+        };
+        self.out.ops.push((span, op));
+    }
 
-            Kind::Code { text: inner, code } => {
-                if !s.inline_code { continue }
-                out.ops.push((inner.clone(), Op::Tint(p.tint)));
-                if code.start > inner.start {
-                    out.ops.push((inner.start..code.start, Op::Fade(0.5)));
-                    for (at, token) in code::tokens(&text[inner.start..code.start - 1], &text[code.clone()]).iter() {
-                        out.ops.push((code.start + at.start..code.start + at.end, Op::Colour(token.colour(p))));
-                    }
-                }
-                around(&mut out, span, inner);
-            }
+    /// An element whose symbols stand on both sides of its text.
+    fn around(&mut self, span: &Span, inner: &Span) {
+        let seen = visibility(self.text, self.view.cursor, span, Some(inner));
+        self.syntax(span.start..inner.start, seen);
+        self.syntax(inner.end..span.end, seen);
+    }
 
-            Kind::Link { text: label, .. } => {
-                if !s.links { continue }
-                out.ops.extend([(label.clone(), Op::Colour(p.accent)), (label.clone(), Op::Underline)]);
-                around(&mut out, span, label);
-            }
+    fn finish(self) -> Styled {
+        let Styler { mut out, quoted, .. } = self;
+        for (line, room) in &mut out.hangs { *room += quoted.get(line).unwrap_or(&0.0) }
+        out.leads.extend(quoted.clone());
+        // Items come last, so that their own hanging wins over the plain one of their quote.
+        out.hangs = quoted.into_iter().chain(std::mem::take(&mut out.hangs)).collect();
+        out
+    }
 
-            Kind::Html { text: inner, side } => {
-                for tag in [span.start..inner.start, inner.end..span.end] {
-                    let seen = visibility(text, view.cursor, &tag, Some(inner));
-                    syntax(&mut out, tag, seen);
-                }
-                // shortcut: `<br>` shows as a gap, because the page can't break a line the file doesn't break.
-                if inner.is_empty() { out.leads.push((span.end, letter)) }
-                if *side > 0.0 { out.sides.extend(lines_in(text, span).iter().filter(|l| visibility(text, view.cursor, l, None) == Seen::Rendered).map(|l| (l.start, *side))) }
-            }
+    fn frontmatter(&mut self, span: &Span) {
+        let text = self.text;
+        let content = line_at(text, span.start).end + 1..line_at(text, span.end).start.saturating_sub(1);
+        if self.view.settings.metadata && visibility(text, self.view.cursor, span, Some(&content)) != Seen::Raw { self.out.ops.push((span.clone(), Op::Fade(0.6))) }
+    }
 
-            Kind::Image { url, alt, room } => {
-                if !s.images { continue }
-                let seen = visibility(text, view.cursor, span, Some(span));
-                // Without its size yet, or without the picture at all, one line is enough for the message.
-                let size = (view.picture)(url).map(|[w, h]| {
-                    let shown = match room { Room::Small => w.min(THUMBNAIL), Room::Natural => w, Room::Exact(width) => *width }
-                        // The hidden letters beside it need a little room too, or they wrap onto a line of their own.
-                        .min(view.width - 16.0 - span.len() as f32 * TINY * LETTER);
-                    [shown, h * shown / w]
-                });
-                let [w, h] = size.unwrap_or([letter * 14.0, base]);
-                if seen == Seen::Rendered {
-                    if in_table(span.start) { continue }
-                    out.ops.extend([(span.clone(), Op::Hide), (span.start..span.start + 1, Op::Height(h + 8.0))]);
-                    out.leads.push((span.start + 1, w + 8.0));
-                    out.marks.push(Mark::Picture { at: span.start, url: url.clone(), alt: alt.clone(), size });
-                } else { out.ops.push((span.clone(), Op::Fade(0.6))) }
-            }
+    fn heading(&mut self, span: &Span, level: u8, title: &Span) {
+        let view = self.view;
+        if !view.settings.headings { return }
+        let scale = [1.5, 1.35, 1.2, 1.1, 1.0, 1.0][usize::from(level - 1)];
+        let room = if level < 4 { 1.8 } else { LINE };
+        self.out.ops.extend([(span.clone(), Op::Size(scale)), (span.clone(), Op::Bold), (span.clone(), Op::Colour(view.palette.heading)), (span.clone(), Op::Height((view.size * scale * room).round()))]);
+        if level == 6 { self.out.ops.push((span.clone(), Op::Fade(0.85))) }
+        self.around(span, title);
+    }
 
-            Kind::Item { marker, ordered, task } => {
-                let row = line_at(text, marker.start);
-                let last = task.as_ref().map_or(marker.end, |(mark, _)| mark.end);
-                let content = (last + 1).min(row.end)..row.end;
-                let seen = visibility(text, view.cursor, marker, Some(&content));
-                let before = quote_marks(text, &row, row.start).last().map_or(row.start, |m| m.end);
-                let mut room = text[before..content.start].chars().count() as f32;
-                match task {
-                    Some((mark, done)) => if s.tasks && seen != Seen::Raw {
-                        if *done { out.ops.extend([(content.clone(), Op::Strike), (content.clone(), Op::Fade(0.6))]) }
-                        if seen == Seen::Ghost { out.ops.push((marker.start..mark.end, Op::Fade(s.ghost_opacity))) }
-                        else {
-                            room -= (mark.start - marker.start) as f32;
-                            out.ops.extend([(marker.start..mark.start, Op::Hide), (mark.clone(), Op::Blank)]);
-                            out.marks.push(Mark::Task { at: mark.clone(), done: *done });
-                        }
-                    },
-                    None => if s.lists && seen != Seen::Raw {
-                        if *ordered { out.ops.push((marker.clone(), Op::Colour(p.accent))) }
-                        else if seen == Seen::Ghost { out.ops.push((marker.clone(), Op::Fade(s.ghost_opacity))) }
-                        else {
-                            out.ops.push((marker.clone(), Op::Blank));
-                            out.marks.push(Mark::Bullet { at: marker.clone() });
-                        }
-                    },
-                }
-                if s.lists { out.hangs.push((row.start, room * letter)) }
-            }
+    fn emphasis(&mut self, element: &Element, inner: &Span) {
+        if !self.view.settings.emphasis { return }
+        self.out.ops.push((inner.clone(), match element.kind { Kind::Bold { .. } => Op::Bold, Kind::Italic { .. } => Op::Italic, _ => Op::Strike }));
+        self.around(&element.span, inner);
+    }
 
-            Kind::Quote { callout, depth } => {
-                if !s.quotes { continue }
-                quote_end = quote_end.max(span.end);
-                let callout = callout.as_ref().filter(|_| s.callouts);
-                let colour = callout.map_or(p.bar, |c| p.callout(c.kind));
-                let indent = view.size * 1.2 * *depth as f32;
-                for line in lines_in(text, span) {
-                    quoted.insert(line.start, indent);
-                    if *depth > 1 { continue }
-                    // Only the line being edited shows its marks; the rest of the quote stays drawn.
-                    let seen = visibility(text, view.cursor, &line, None);
-                    for mark in quote_marks(text, &line, line.start) {
-                        out.ops.push((mark, if seen == Seen::Rendered { Op::Hide } else { Op::Fade(0.4) }));
-                    }
-                }
-                out.marks.push(Mark::Quote { span: span.clone(), depth: *depth, colour, tint: match callout { Some(c) => Some(p.callout(c.kind).gamma_multiply(0.08)), None => (p.quote != p.page).then_some(p.quote) } });
-                let Some(callout) = callout else {
-                    if s.italic_quotes { out.ops.push((span.clone(), Op::Italic)) }
-                    continue;
-                };
-                out.ops.extend([(callout.title.clone(), Op::Bold), (callout.title.clone(), Op::Colour(colour))]);
-                let body = callout_body(text, element);
-                let folded = body.is_some() && view.folds.contains(&span.start);
-                let first = line_at(text, span.start);
-                if visibility(text, view.cursor, &(span.start..span.start), None) == Seen::Rendered {
-                    if callout.title.is_empty() {
-                        // `[!NOTE]` without a title of its own: the typed name becomes the title.
-                        let name = callout.mark.start + 2..callout.mark.start + 2 + callout_name(callout.kind).len();
-                        out.ops.extend([(callout.mark.start..name.start, Op::Hide), (name.end..callout.mark.end, Op::Hide), (name.clone(), Op::Bold), (name, Op::Colour(colour))]);
-                    } else { out.ops.push((callout.mark.clone(), Op::Hide)) }
-                    quoted.insert(first.start, indent + view.size * 1.5);
-                    out.marks.push(Mark::Callout { at: span.start, kind: callout.kind, title_end: first.end, body: body.clone(), folded });
-                }
-                if folded && let Some(body) = body { out.ops.extend([(body.clone(), Op::Hide), (body, Op::Height(0.0))]) }
+    fn inline_code(&mut self, span: &Span, inner: &Span, code: &Span) {
+        let (text, p) = (self.text, self.view.palette);
+        if !self.view.settings.inline_code { return }
+        self.out.ops.push((inner.clone(), Op::Tint(p.tint)));
+        if code.start > inner.start {
+            self.out.ops.push((inner.start..code.start, Op::Fade(0.5)));
+            for (at, token) in code::tokens(&text[inner.start..code.start - 1], &text[code.clone()]).iter() {
+                self.out.ops.push((code.start + at.start..code.start + at.end, Op::Colour(token.colour(p))));
             }
+        }
+        self.around(span, inner);
+    }
 
-            Kind::Rule => {
-                if !s.rules { continue }
-                let seen = visibility(text, view.cursor, span, None);
-                syntax(&mut out, span.clone(), seen);
-                if seen == Seen::Rendered { out.marks.push(Mark::Rule { at: span.clone() }) }
-            }
+    fn link(&mut self, span: &Span, label: &Span) {
+        if !self.view.settings.links { return }
+        self.out.ops.extend([(label.clone(), Op::Colour(self.view.palette.accent)), (label.clone(), Op::Underline)]);
+        self.around(span, label);
+    }
 
-            Kind::Fence { language, code, closing } => {
-                if !s.code_blocks { continue }
-                let first = line_at(text, span.start);
-                let last = line_at(text, span.end);
-                let inside = first.end + 1..if closing.is_some() { last.start - 1 } else { last.end };
-                let seen = visibility(text, view.cursor, span, Some(&inside));
-                let diagram = language == "mermaid" && s.diagrams;
-                let source = code_text(text, span, code);
-                let mut problem = None;
-                if diagram && !source.trim().is_empty() && seen != Seen::Raw {
-                    let drawing = diagrams::draw(&source, s.diagram_style, p);
-                    let size = match &*drawing {
-                        Drawing::Failed(message) => { problem = Some(format!("This diagram can't be drawn: {message}")); None }
-                        Drawing::Picture { size: [w, h], .. } => {
-                            let scale = (view.size / 16.0).min(view.width / w);
-                            Some([w * scale, h * scale])
-                        }
-                        Drawing::Text(lines) => Some([lines.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * letter, lines.lines().count() as f32 * view.size * 1.3]),
-                    };
-                    if let Some(size) = size.filter(|_| seen == Seen::Rendered) {
-                        let lines = first.start..last.end;
-                        out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(size[1] + 16.0))]);
-                        out.marks.push(Mark::Diagram { at: span.start, code: code.start, drawing, size });
-                        continue;
-                    }
-                }
-                if seen != Seen::Raw {
-                    out.ops.push((span.start..first.end, Op::Fade(s.ghost_opacity)));
-                    if let Some(closing) = closing { out.ops.push((closing.clone(), Op::Fade(s.ghost_opacity))) }
-                }
-                // Code inside a quote has quote marks between its lines, which the colouring can't read.
-                if span.start >= quote_end {
-                    for (at, token) in code::tokens(language, &text[code.clone()]).iter() {
-                        out.ops.push((code.start + at.start..code.start + at.end, Op::Colour(token.colour(p))));
-                    }
-                }
-                for line in lines_in(text, span) {
-                    let column = text[line.clone()].bytes().take(span.start - first.start).take_while(|b| b" \t>".contains(b)).count();
-                    if column < line.len() { out.leads.push((line.start + column, BLOCK_PAD)) }
-                }
-                let copy = (s.copy_button && !diagram && !source.is_empty()).then_some(source);
-                out.marks.push(Mark::Code { span: span.clone(), copy, problem });
-            }
+    fn html(&mut self, span: &Span, inner: &Span, side: f32) {
+        let (text, cursor) = (self.text, self.view.cursor);
+        for tag in [span.start..inner.start, inner.end..span.end] {
+            let seen = visibility(text, cursor, &tag, Some(inner));
+            self.syntax(tag, seen);
+        }
+        // shortcut: `<br>` shows as a gap, because the page can't break a line the file doesn't break.
+        if inner.is_empty() { self.out.leads.push((span.end, self.letter)) }
+        if side > 0.0 { self.out.sides.extend(lines_in(text, span).iter().filter(|l| visibility(text, cursor, l, None) == Seen::Rendered).map(|l| (l.start, side))) }
+    }
 
-            Kind::Table { align, divider, rows } => {
-                if !s.tables { continue }
-                let lines = lines_in(text, span);
-                // A table wider than the page gets smaller letters, because wrapped rows can't be read.
-                let mut gaps = column_gaps(text, rows, divider, align);
-                // Where each letter of a line lands, in letters, once the columns are lined up.
-                let column = |line: &Span, at: usize| text[line.start..at].chars().count() + gaps.iter().filter(|(g, _)| *g >= line.start && *g <= at).map(|(_, n)| n).sum::<usize>();
-                let widest = lines.iter().map(|l| column(l, l.end)).max().unwrap_or(0) as f32 * letter;
-                // A table a little too wide gets smaller letters; a much wider one keeps them readable and wraps.
-                let fit = view.width / widest * 0.98;
-                let scale = if fit < 1.0 && fit >= 0.85 { fit } else { 1.0 };
-                if scale < 1.0 { out.ops.push((span.clone(), Op::Size(scale))) }
-                let wide = letter * scale;
-                if widest * scale > view.width && visibility(text, view.cursor, span, None) == Seen::Rendered {
-                    // Too wide to line up as text: hide it and draw a grid whose cells wrap inside their column.
-                    let cells: Vec<Vec<Vec<(char, u8)>>> = rows.iter().map(|r| r.cells.iter().map(|c| plain(&text[c.clone()])).collect()).collect();
-                    let widths = column_widths(&cells, align.len(), (view.width / letter) as usize);
-                    let cells: Vec<Vec<Vec<Line>>> = cells.iter().map(|r| r.iter().zip(&widths).map(|(c, w)| wrap(c, *w)).collect()).collect();
-                    let height = cells.iter().map(|r| r.iter().map(Vec::len).max().unwrap_or(1).max(1)).sum::<usize>() as f32 * base + base * 0.5;
-                    let lines = line_at(text, span.start).start..line_at(text, span.end).end;
-                    out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(height))]);
-                    let sides = align.iter().map(|a| match a { Alignment::Center => 0.5, Alignment::Right => 1.0, _ => 0.0 }).collect();
-                    out.marks.push(Mark::Grid { at: span.start, cells, widths, sides });
-                    continue;
+    fn image(&mut self, span: &Span, url: &str, alt: &str, room: &Room) {
+        let (view, letter) = (self.view, self.letter);
+        if !view.settings.images { return }
+        let seen = visibility(self.text, view.cursor, span, Some(span));
+        // Without its size yet, or without the picture at all, one line is enough for the message.
+        let size = (view.picture)(url).map(|[w, h]| {
+            let shown = match room { Room::Small => w.min(THUMBNAIL), Room::Natural => w, Room::Exact(width) => *width }
+                // The hidden letters beside it need a little room too, or they wrap onto a line of their own.
+                .min(view.width - 16.0 - span.len() as f32 * TINY * LETTER);
+            [shown, h * shown / w]
+        });
+        let [w, h] = size.unwrap_or([letter * 14.0, self.base]);
+        if seen == Seen::Rendered {
+            if self.in_table(span.start) { return }
+            self.out.ops.extend([(span.clone(), Op::Hide), (span.start..span.start + 1, Op::Height(h + 8.0))]);
+            self.out.leads.push((span.start + 1, w + 8.0));
+            self.out.marks.push(Mark::Picture { at: span.start, url: url.to_owned(), alt: alt.to_owned(), size });
+        } else { self.out.ops.push((span.clone(), Op::Fade(0.6))) }
+    }
+
+    fn item(&mut self, marker: &Span, ordered: bool, task: &Option<(Span, bool)>) {
+        let (text, s, p) = (self.text, self.view.settings, self.view.palette);
+        let out = &mut self.out;
+        let row = line_at(text, marker.start);
+        let last = task.as_ref().map_or(marker.end, |(mark, _)| mark.end);
+        let content = (last + 1).min(row.end)..row.end;
+        let seen = visibility(text, self.view.cursor, marker, Some(&content));
+        let before = quote_marks(text, &row, row.start).last().map_or(row.start, |m| m.end);
+        let mut room = text[before..content.start].chars().count() as f32;
+        match task {
+            Some((mark, done)) => if s.tasks && seen != Seen::Raw {
+                if *done { out.ops.extend([(content.clone(), Op::Strike), (content.clone(), Op::Fade(0.6))]) }
+                if seen == Seen::Ghost { out.ops.push((marker.start..mark.end, Op::Fade(s.ghost_opacity))) }
+                else {
+                    room -= (mark.start - marker.start) as f32;
+                    out.ops.extend([(marker.start..mark.start, Op::Hide), (mark.clone(), Op::Blank)]);
+                    out.marks.push(Mark::Task { at: mark.clone(), done: *done });
                 }
-                let wrapped = widest * scale > view.width;
-                if wrapped && let Some(head) = rows.first() {
-                    // The lined-up columns that fit stay lined up; a row wraps under the first column that doesn't fit.
-                    let fits = pipes(text, &head.span).into_iter().map(|p| column(&head.span, p)).take_while(|c| *c as f32 * wide < view.width * 0.6).last().unwrap_or(0);
-                    let line_of = |at: usize| lines.iter().find(|l| l.start <= at && at <= l.end).cloned().unwrap_or(at..at);
-                    let keep: Vec<bool> = gaps.iter().map(|(at, _)| column(&line_of(*at), *at) <= fits).collect();
-                    let mut keep = keep.into_iter();
-                    gaps.retain(|_| keep.next().unwrap_or(false));
-                    for row in rows { out.hangs.push((row.span.start, (fits + 2) as f32 * wide)) }
+            },
+            None => if s.lists && seen != Seen::Raw {
+                if ordered { out.ops.push((marker.clone(), Op::Colour(p.accent))) }
+                else if seen == Seen::Ghost { out.ops.push((marker.clone(), Op::Fade(s.ghost_opacity))) }
+                else {
+                    out.ops.push((marker.clone(), Op::Blank));
+                    out.marks.push(Mark::Bullet { at: marker.clone() });
                 }
-                out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n as f32 * wide)));
-                let editing = visibility(text, view.cursor, span, None) != Seen::Rendered;
-                if visibility(text, view.cursor, divider, None) == Seen::Rendered {
-                    out.ops.push((divider.clone(), if editing { Op::Fade(s.ghost_opacity) } else { Op::Blank }));
-                }
-                let mut signs = vec![];
-                for (index, row) in rows.iter().enumerate() {
-                    if index == 0 { out.ops.push((row.span.clone(), Op::Bold)) }
-                    if visibility(text, view.cursor, &row.span, None) != Seen::Rendered { continue }
-                    // Wrapped rows need their `|` signs to tell the columns apart.
-                    for pipe in pipes(text, &row.span) { out.ops.push((pipe..pipe + 1, if wrapped { Op::Fade(s.ghost_opacity) } else { Op::Blank })) }
-                    if index > 0 { continue }
-                    signs.extend(row.cells.iter().zip(align).filter_map(|(cell, side)| match side {
-                        Alignment::Left => Some((cell.end, -1.0)),
-                        Alignment::Center => Some((cell.end, 0.0)),
-                        Alignment::Right => Some((cell.end, 1.0)),
-                        Alignment::None => None,
-                    }));
-                }
-                let first = line_at(text, span.start);
-                let above = (first.start > 0).then(|| line_at(text, first.start - 1)).filter(|l| text[l.clone()].trim().is_empty());
-                let label = above.filter(|_| !editing).map(|l| (l.start, format!("Table  {} × {}", align.len(), rows.len())));
-                if let Some(head) = rows.first() {
-                    let whole = |span: &Span| span.start..span.end;
-                    out.marks.push(Mark::Table { head: whole(&head.span), divider: if editing { 0..0 } else { divider.clone() }, rows: rows.iter().map(|r| r.span.clone()).collect(), label, align: signs });
-                }
+            },
+        }
+        if s.lists { out.hangs.push((row.start, room * self.letter)) }
+    }
+
+    fn quote(&mut self, element: &Element, callout: &Option<Callout>, depth: usize) {
+        let (text, view, s, p) = (self.text, self.view, self.view.settings, self.view.palette);
+        let span = &element.span;
+        if !s.quotes { return }
+        self.quote_end = self.quote_end.max(span.end);
+        let callout = callout.as_ref().filter(|_| s.callouts);
+        let colour = callout.map_or(p.bar, |c| p.callout(c.kind));
+        let indent = view.size * 1.2 * depth as f32;
+        for line in lines_in(text, span) {
+            self.quoted.insert(line.start, indent);
+            if depth > 1 { continue }
+            // Only the line being edited shows its marks; the rest of the quote stays drawn.
+            let seen = visibility(text, view.cursor, &line, None);
+            for mark in quote_marks(text, &line, line.start) {
+                self.out.ops.push((mark, if seen == Seen::Rendered { Op::Hide } else { Op::Fade(0.4) }));
             }
+        }
+        self.out.marks.push(Mark::Quote { span: span.clone(), depth, colour, tint: match callout { Some(c) => Some(p.callout(c.kind).gamma_multiply(0.08)), None => (p.quote != p.page).then_some(p.quote) } });
+        let Some(callout) = callout else {
+            if s.italic_quotes { self.out.ops.push((span.clone(), Op::Italic)) }
+            return;
+        };
+        self.callout(element, callout, colour, indent);
+    }
+
+    /// The title line of a callout, and its body when folded.
+    fn callout(&mut self, element: &Element, callout: &Callout, colour: Color32, indent: f32) {
+        let (text, view) = (self.text, self.view);
+        let span = &element.span;
+        self.out.ops.extend([(callout.title.clone(), Op::Bold), (callout.title.clone(), Op::Colour(colour))]);
+        let body = callout_body(text, element);
+        let folded = body.is_some() && view.folds.contains(&span.start);
+        let first = line_at(text, span.start);
+        if visibility(text, view.cursor, &(span.start..span.start), None) == Seen::Rendered {
+            if callout.title.is_empty() {
+                // `[!NOTE]` without a title of its own: the typed name becomes the title.
+                let name = callout.mark.start + 2..callout.mark.start + 2 + callout_name(callout.kind).len();
+                self.out.ops.extend([(callout.mark.start..name.start, Op::Hide), (name.end..callout.mark.end, Op::Hide), (name.clone(), Op::Bold), (name, Op::Colour(colour))]);
+            } else { self.out.ops.push((callout.mark.clone(), Op::Hide)) }
+            self.quoted.insert(first.start, indent + view.size * 1.5);
+            self.out.marks.push(Mark::Callout { at: span.start, kind: callout.kind, title_end: first.end, body: body.clone(), folded });
+        }
+        if folded && let Some(body) = body { self.out.ops.extend([(body.clone(), Op::Hide), (body, Op::Height(0.0))]) }
+    }
+
+    fn rule(&mut self, span: &Span) {
+        if !self.view.settings.rules { return }
+        let seen = visibility(self.text, self.view.cursor, span, None);
+        self.syntax(span.clone(), seen);
+        if seen == Seen::Rendered { self.out.marks.push(Mark::Rule { at: span.clone() }) }
+    }
+
+    fn fence(&mut self, span: &Span, language: &str, code: &Span, closing: &Option<Span>) {
+        let (text, view, s, p, letter) = (self.text, self.view, self.view.settings, self.view.palette, self.letter);
+        if !s.code_blocks { return }
+        let first = line_at(text, span.start);
+        let last = line_at(text, span.end);
+        let inside = first.end + 1..if closing.is_some() { last.start - 1 } else { last.end };
+        let seen = visibility(text, view.cursor, span, Some(&inside));
+        let diagram = language == "mermaid" && s.diagrams;
+        let source = code_text(text, span, code);
+        let mut problem = None;
+        if diagram && !source.trim().is_empty() && seen != Seen::Raw {
+            let drawing = diagrams::draw(&source, s.diagram_style, p);
+            let size = match &*drawing {
+                Drawing::Failed(message) => { problem = Some(format!("This diagram can't be drawn: {message}")); None }
+                Drawing::Picture { size: [w, h], .. } => {
+                    let scale = (view.size / 16.0).min(view.width / w);
+                    Some([w * scale, h * scale])
+                }
+                Drawing::Text(lines) => Some([lines.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * letter, lines.lines().count() as f32 * view.size * 1.3]),
+            };
+            if let Some(size) = size.filter(|_| seen == Seen::Rendered) {
+                let lines = first.start..last.end;
+                self.out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(size[1] + 16.0))]);
+                self.out.marks.push(Mark::Diagram { at: span.start, code: code.start, drawing, size });
+                return;
+            }
+        }
+        if seen != Seen::Raw {
+            self.out.ops.push((span.start..first.end, Op::Fade(s.ghost_opacity)));
+            if let Some(closing) = closing { self.out.ops.push((closing.clone(), Op::Fade(s.ghost_opacity))) }
+        }
+        // Code inside a quote has quote marks between its lines, which the colouring can't read.
+        if span.start >= self.quote_end {
+            for (at, token) in code::tokens(language, &text[code.clone()]).iter() {
+                self.out.ops.push((code.start + at.start..code.start + at.end, Op::Colour(token.colour(p))));
+            }
+        }
+        for line in lines_in(text, span) {
+            let column = text[line.clone()].bytes().take(span.start - first.start).take_while(|b| b" \t>".contains(b)).count();
+            if column < line.len() { self.out.leads.push((line.start + column, BLOCK_PAD)) }
+        }
+        let copy = (s.copy_button && !diagram && !source.is_empty()).then_some(source);
+        self.out.marks.push(Mark::Code { span: span.clone(), copy, problem });
+    }
+
+    fn table(&mut self, span: &Span, align: &[Alignment], divider: &Span, rows: &[Row]) {
+        let (text, view, s) = (self.text, self.view, self.view.settings);
+        if !s.tables { return }
+        let lines = lines_in(text, span);
+        // A table wider than the page gets smaller letters, because wrapped rows can't be read.
+        let mut gaps = column_gaps(text, rows, divider, align);
+        let widest = lines.iter().map(|l| column(text, &gaps, l, l.end)).max().unwrap_or(0) as f32 * self.letter;
+        // A table a little too wide gets smaller letters; a much wider one keeps them readable and wraps.
+        let fit = view.width / widest * 0.98;
+        let scale = if fit < 1.0 && fit >= 0.85 { fit } else { 1.0 };
+        if scale < 1.0 { self.out.ops.push((span.clone(), Op::Size(scale))) }
+        let wide = self.letter * scale;
+        if widest * scale > view.width && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows); return }
+        let wrapped = widest * scale > view.width;
+        if wrapped && let Some(head) = rows.first() { self.wrap_columns(&lines, &mut gaps, head, rows, wide) }
+        self.out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n as f32 * wide)));
+        let editing = visibility(text, view.cursor, span, None) != Seen::Rendered;
+        if visibility(text, view.cursor, divider, None) == Seen::Rendered {
+            self.out.ops.push((divider.clone(), if editing { Op::Fade(s.ghost_opacity) } else { Op::Blank }));
+        }
+        let signs = self.table_rows(rows, align, wrapped);
+        let first = line_at(text, span.start);
+        let above = (first.start > 0).then(|| line_at(text, first.start - 1)).filter(|l| text[l.clone()].trim().is_empty());
+        let label = above.filter(|_| !editing).map(|l| (l.start, format!("Table  {} × {}", align.len(), rows.len())));
+        if let Some(head) = rows.first() {
+            let whole = |span: &Span| span.start..span.end;
+            self.out.marks.push(Mark::Table { head: whole(&head.span), divider: if editing { 0..0 } else { divider.clone() }, rows: rows.iter().map(|r| r.span.clone()).collect(), label, align: signs });
         }
     }
 
-    for (line, room) in &mut out.hangs { *room += quoted.get(line).unwrap_or(&0.0) }
-    out.leads.extend(quoted.clone());
-    // Items come last, so that their own hanging wins over the plain one of their quote.
-    out.hangs = quoted.into_iter().chain(std::mem::take(&mut out.hangs)).collect();
-    out
+    /// Too wide to line up as text: hide it and draw a grid whose cells wrap inside their column.
+    fn grid(&mut self, span: &Span, align: &[Alignment], rows: &[Row]) {
+        let (text, view, letter, base) = (self.text, self.view, self.letter, self.base);
+        let cells: Vec<Vec<Vec<(char, u8)>>> = rows.iter().map(|r| r.cells.iter().map(|c| plain(&text[c.clone()])).collect()).collect();
+        let widths = column_widths(&cells, align.len(), (view.width / letter) as usize);
+        let cells: Vec<Vec<Vec<Line>>> = cells.iter().map(|r| r.iter().zip(&widths).map(|(c, w)| wrap(c, *w)).collect()).collect();
+        let height = cells.iter().map(|r| r.iter().map(Vec::len).max().unwrap_or(1).max(1)).sum::<usize>() as f32 * base + base * 0.5;
+        let lines = line_at(text, span.start).start..line_at(text, span.end).end;
+        self.out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(height))]);
+        let sides = align.iter().map(|a| match a { Alignment::Center => 0.5, Alignment::Right => 1.0, _ => 0.0 }).collect();
+        self.out.marks.push(Mark::Grid { at: span.start, cells, widths, sides });
+    }
+
+    /// The lined-up columns that fit stay lined up; a row wraps under the first column that doesn't fit.
+    fn wrap_columns(&mut self, lines: &[Span], gaps: &mut Vec<(usize, usize)>, head: &Row, rows: &[Row], wide: f32) {
+        let text = self.text;
+        let fits = pipes(text, &head.span).into_iter().map(|p| column(text, gaps, &head.span, p)).take_while(|c| *c as f32 * wide < self.view.width * 0.6).last().unwrap_or(0);
+        let line_of = |at: usize| lines.iter().find(|l| l.start <= at && at <= l.end).cloned().unwrap_or(at..at);
+        let keep: Vec<bool> = gaps.iter().map(|(at, _)| column(text, gaps, &line_of(*at), *at) <= fits).collect();
+        let mut keep = keep.into_iter();
+        gaps.retain(|_| keep.next().unwrap_or(false));
+        for row in rows { self.out.hangs.push((row.span.start, (fits + 2) as f32 * wide)) }
+    }
+
+    /// Makes the head bold and hides the `|` signs, and finds where the head's alignment signs go.
+    fn table_rows(&mut self, rows: &[Row], align: &[Alignment], wrapped: bool) -> Vec<(usize, f32)> {
+        let (text, view) = (self.text, self.view);
+        let mut signs = vec![];
+        for (index, row) in rows.iter().enumerate() {
+            if index == 0 { self.out.ops.push((row.span.clone(), Op::Bold)) }
+            if visibility(text, view.cursor, &row.span, None) != Seen::Rendered { continue }
+            // Wrapped rows need their `|` signs to tell the columns apart.
+            for pipe in pipes(text, &row.span) { self.out.ops.push((pipe..pipe + 1, if wrapped { Op::Fade(view.settings.ghost_opacity) } else { Op::Blank })) }
+            if index > 0 { continue }
+            signs.extend(row.cells.iter().zip(align).filter_map(|(cell, side)| match side {
+                Alignment::Left => Some((cell.end, -1.0)),
+                Alignment::Center => Some((cell.end, 0.0)),
+                Alignment::Right => Some((cell.end, 1.0)),
+                Alignment::None => None,
+            }));
+        }
+        signs
+    }
 }
 
 #[derive(Clone, Debug)]
