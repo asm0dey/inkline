@@ -301,13 +301,16 @@ impl App {
     // ---------- Commands ----------
 
     fn run(&mut self, ctx: &Context, frame: &eframe::Frame, command: Command) {
+        // New runs first: closing the last document calls it with no docs left to index.
+        if matches!(command, Command::New) {
+            self.untitled += 1;
+            let name = if self.untitled == 1 { "Untitled.md".into() } else { format!("Untitled {}.md", self.untitled) };
+            self.add(&name, None, String::new(), Encoding::default());
+            return;
+        }
         let doc = &mut self.docs[self.active];
         match command {
-            Command::New => {
-                self.untitled += 1;
-                let name = if self.untitled == 1 { "Untitled.md".into() } else { format!("Untitled {}.md", self.untitled) };
-                self.add(&name, None, String::new(), Encoding::default());
-            }
+            Command::New => unreachable!(),
             Command::Open => self.dialog(ctx, frame, |d| {
                 let answer = d.add_filter("Markdown and text", &files::TEXT_TYPES).add_filter("All files", &["*"]).pick_files();
                 Box::pin(async move { answer.await.map(|f| Reply::Open(f.iter().map(|f| f.path().into()).collect())) })

@@ -543,10 +543,12 @@ fn rows(galley: &Galley, text: &str) -> Vec<Row> {
     let mut starts = true;
     galley.rows.iter().map(|row| {
         let start = at;
-        for c in text[start..].chars().take(row.glyphs.len()) { at += c.len_utf8() }
+        let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+        // Shaped text (Hebrew marks, ligatures) can hold more or fewer glyphs than characters, so stay inside the line.
+        at = text[start..end].char_indices().nth(row.glyphs.len()).map_or(end, |(i, _)| start + i);
         let number = starts.then(|| { line += 1; line });
         starts = row.ends_with_newline;
-        if starts { at = (at + 1).min(text.len()) }
+        if starts { at = (end + 1).min(text.len()) }
         Row { start, line: number }
     }).collect()
 }
@@ -625,7 +627,8 @@ pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).ma
 
 #[cfg(test)]
 mod tests {
-    use super::shifted;
+    use super::{rows, shifted};
+    use eframe::egui;
 
     #[test]
     fn positions_follow_edits() {
@@ -633,5 +636,18 @@ mod tests {
         assert_eq!(shifted("a\n> x", "\n> x", 2), 1);
         assert_eq!(shifted("> x\na", "> x\nabc", 0), 0);
         assert_eq!(shifted("aXXb", "ab", 2), 1);
+    }
+
+    #[test]
+    fn rows_start_on_characters_in_hebrew() {
+        let text = "שָׁלוֹם עוֹלָם, זֶהוּ טֶקְסְט אָרֹךְ מְאֹד שֶׁצָּרִיךְ לְהִשָּׁבֵר לְכַמָּה שׁוּרוֹת\nמִי\n\nאֵין עוֹד מִלְּבַדּוֹ ‏ﬠﬡ יִשְׂרָאֵל\nend";
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let galley = ui.fonts_mut(|f| f.layout(text.to_string(), egui::FontId::proportional(14.0), egui::Color32::BLACK, 80.0));
+            let starts: Vec<usize> = rows(&galley, text).iter().map(|r| r.start).collect();
+            assert!(starts.iter().all(|s| text.is_char_boundary(*s)), "{starts:?}");
+            for line in [text.find("מִי").unwrap(), text.find("אֵין").unwrap(), text.find("end").unwrap()] { assert!(starts.contains(&line), "{line} not in {starts:?}") }
+        });
+        output.textures_delta.clear();
     }
 }
