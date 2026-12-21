@@ -109,10 +109,19 @@ struct App {
     focus: bool,
     /// The font last handed to egui, so a new choice in Settings is installed once.
     font: Option<Option<String>>,
+    /// Set by `--screenshot` or `--self-test`: Craft Anything's checks of a build.
+    check: Option<Check>,
+}
+
+#[derive(Default)]
+struct Check { screenshot: Option<PathBuf>, self_test: Option<PathBuf>, frame: u32, start: usize, steps: Vec<serde_json::Value> }
+
+impl Check {
+    fn step(&mut self, step: &str, passed: bool, detail: String) { self.steps.push(serde_json::json!({ "step": step, "passed": passed, "detail": detail })) }
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>, check: Option<Check>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Ctrl and plus change the size of the text, which this program does itself.
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -121,10 +130,11 @@ impl App {
         let font = Some(settings.font.clone());
         let mut app = Self {
             settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, untitled: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
-            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, font,
+            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
-        for path in std::env::args_os().skip(1).map(PathBuf::from) {
+        app.check = check;
+        for path in files {
             let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() { app.open_folder(path) } else { app.open(&cc.egui_ctx, &path) }
         }
@@ -571,6 +581,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let p = Palette::pick(&self.settings.look, ctx.system_theme() == Some(egui::Theme::Dark), &self.themes);
         if self.painted != Some(p) { p.apply(&ctx); self.painted = Some(p) }
+        self.run_check(&ctx);
         if self.font.as_ref() != Some(&self.settings.font) { install_fonts(&ctx, self.settings.font.as_deref()); self.font = Some(self.settings.font.clone()) }
 
         self.answered(&ctx, frame);
@@ -613,7 +624,24 @@ impl eframe::App for App {
         self.retitle(&ctx);
     }
 
-    fn save(&mut self, storage: &mut dyn eframe::Storage) { eframe::set_value(storage, "settings", &self.settings) }
+    fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
+        let Some(check) = &self.check else { return };
+        // The check window never takes focus, so it is told it has it, and gets the scripted keys.
+        raw.focused = true;
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        if check.self_test.is_some() {
+            match check.frame {
+                12..=14 => raw.events.push(key(Key::ArrowDown)),
+                24 => raw.events.push(egui::Event::Text("Typed by the self-test. ".into())),
+                _ => {}
+            }
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.check.is_some() { return } // a check never changes the person's settings
+        eframe::set_value(storage, "settings", &self.settings)
+    }
 
     // Scroll places and cursors belong to one run; the window's own size is kept separately.
     fn persist_egui_memory(&self) -> bool { false }
@@ -727,6 +755,52 @@ fn matches(text: &str, words: &str) -> Vec<Span> {
     text.match_indices(&words).map(|(at, found)| at..at + found.len()).collect()
 }
 
+impl App {
+    /// Drives `--screenshot` and `--self-test`, one step per frame, then leaves.
+    fn run_check(&mut self, ctx: &Context) {
+        let Some(check) = &mut self.check else { return };
+        ctx.request_repaint();
+        check.frame += 1;
+        let page = &self.docs[self.active].page;
+        if check.self_test.is_some() {
+            match check.frame {
+                10 => check.start = page.cursor,
+                22 => { let (from, to) = (check.start, page.cursor); check.step("move", to > from, format!("three presses of the down arrow moved the cursor from byte {from} to {to}")) }
+                23 => check.start = page.text.len(),
+                34 => {
+                    let grew = page.text.len() > check.start && page.text.contains("Typed by the self-test.");
+                    check.step("act", grew, format!("typing changed the document from {} to {} bytes", check.start, page.text.len()));
+                    match theme::system_fonts().first() {
+                        Some(name) => self.settings.font = Some(name.clone()),
+                        None => check.step("font", false, "this computer lists no fonts".into()),
+                    }
+                }
+                44 => if let Some(name) = self.settings.font.clone() {
+                    let used = ctx.fonts(|f| f.definitions().families.get(&theme::writing(false, false)).and_then(|v| v.first().cloned()));
+                    check.step("font", used.as_deref() == Some("chosen-mono"), format!("chose {name} in Settings; the page now writes with {}", used.unwrap_or_default()));
+                },
+                45 => {
+                    let hud = !self.title.is_empty() && !self.docs.is_empty();
+                    check.step("hud", hud, format!("window title \"{}\", {} document tab(s), status line with line and words drawn", self.title, self.docs.len()));
+                    let out = serde_json::json!({ "version": 1, "steps": check.steps });
+                    let path = check.self_test.clone().unwrap_or_default();
+                    if let Err(e) = fs::write(&path, serde_json::to_string_pretty(&out).unwrap_or_default()) { eprintln!("couldn't write {}: {e}", path.display()); std::process::exit(1) }
+                    std::process::exit(0);
+                }
+                _ => {}
+            }
+        } else if check.frame == 120 && let Some(path) = check.screenshot.clone() {
+            ctx.request_screenshot(move |image| {
+                let [w, h] = image.resolution();
+                let pixels: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+                let saved = image::RgbaImage::from_raw(w as u32, h as u32, pixels).map(|i| i.save(&path));
+                if !matches!(saved, Some(Ok(()))) { eprintln!("couldn't save {}", path.display()); std::process::exit(1) }
+                std::process::exit(0);
+            });
+        }
+    }
+}
+
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
 fn tree(ui: &mut Ui, dir: &Path, files: &[PathBuf], here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>) {
     let mut folders: std::collections::BTreeMap<String, (PathBuf, Vec<PathBuf>)> = Default::default();
@@ -792,7 +866,21 @@ fn plain(path: PathBuf) -> PathBuf {
 }
 
 fn main() -> eframe::Result {
+    let (mut files, mut check) = (vec![], Check::default());
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--screenshot") => check.screenshot = args.next().map(PathBuf::from),
+            Some("--self-test") => check.self_test = args.next().map(PathBuf::from),
+            _ => files.push(PathBuf::from(arg)),
+        }
+    }
+    let check = (check.screenshot.is_some() || check.self_test.is_some()).then_some(check);
     let mut viewport = egui::ViewportBuilder::default().with_app_id("inkline").with_inner_size([1180.0, 800.0]).with_min_inner_size([520.0, 360.0]).with_drag_and_drop(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) { viewport = viewport.with_icon(icon) }
-    eframe::run_native(APP, eframe::NativeOptions { viewport, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    if check.is_some() {
+        viewport = viewport.with_active(false);
+        #[cfg(windows)] { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom) }
+    }
+    eframe::run_native(APP, eframe::NativeOptions { viewport, run_and_return: false, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc, files, check)))))
 }
