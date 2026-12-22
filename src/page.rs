@@ -179,7 +179,9 @@ impl Page {
             };
             if cache.as_ref().is_none_or(|(old, ..)| *old != key) {
                 let size = |url: &str| match pictures.get(url) { Some(Picture::Ready(texture)) => Some(texture.size.into()), _ => None };
-                let view = View { settings: setup.settings, palette, size: setup.size, width, cursor, folds, picture: &size, found: setup.found };
+                let font = FontId::new(setup.size, writing(false, false));
+                let letters = |piece: &str| ui.fonts_mut(|f| f.layout_no_wrap(piece.to_string(), font.clone(), Color32::WHITE).size().x) / (setup.size * LETTER);
+                let view = View { settings: setup.settings, palette, size: setup.size, width, cursor, folds, picture: &size, letters: &letters, found: setup.found };
                 let parsed = if !setup.markdown { vec![] } else if text == before { elements.to_vec() } else { parse(text) };
                 let styled = style(text, &parsed, &view);
                 let job = job(text, &styled, &view);

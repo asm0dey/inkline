@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 use inkline::{markdown::{CalloutKind, Kind, Room, parse}, settings::{Look, Settings}, style::{Mark, Op, View, job, style}, theme::Palette};
 
+/// Letters as a font draws them: a variation sign takes no room, a skull takes two.
+fn letters(piece: &str) -> f32 { piece.chars().map(|c| match c { '\u{FE0F}' => 0.0, '💀' => 2.0, _ => 1.0 }).sum() }
+
 fn with<T>(text: &str, cursor: usize, settings: &Settings, folds: &BTreeSet<usize>, f: impl FnOnce(&inkline::style::Styled, &View) -> T) -> T {
     let palette = Palette::pick(&Look::Light, false, &[]);
-    let view = View { settings, palette: &palette, size: 16.0, width: 800.0, cursor: Some(cursor), folds, picture: &|_| None, found: &[] };
+    let view = View { settings, palette: &palette, size: 16.0, width: 800.0, cursor: Some(cursor), folds, picture: &|_| None, letters: &letters, found: &[] };
     f(&style(text, &parse(text), &view), &view)
 }
 
@@ -116,12 +119,13 @@ fn diagrams_take_the_place_of_their_source() {
 #[test]
 fn unpadded_tables_line_up() {
     let on = Settings { tables: true, ..Default::default() };
-    for (text, right) in [("| Action | Keys |\n| --- | --- |\n| Find | Ctrl+Shift+F |\n| Split right | a \\| b |\n\n", false), ("a|b\n-|-:\nlong one|1\nx|22\n\n", true)] {
+    for (text, right) in [("| Action | Keys |\n| --- | --- |\n| Find | Ctrl+Shift+F |\n| Split right | a \\| b |\n\n", false), ("a|b\n-|-:\nlong one|1\nx|22\n\n", true),
+        ("| Q | Keys |\n|---|---|\n| ⚠️ bad | Ctrl+Shift+F |\n| 💀 worst | a \\| b |\n\n", false)] {
         with(text, text.len(), &on, &BTreeSet::new(), |styled, view| {
             let job = job(text, styled, view);
-            // Where a letter lands: every letter is equally wide, and sections can add room in front.
+            // Where a letter lands: letters are as wide as `letters` says, and sections can add room in front.
             let x = |at: usize| job.sections.iter().take_while(|s| s.byte_range.start.0 <= at).filter(|s| s.byte_range.start.0 >= text[..at].rfind('\n').map_or(0, |i| i + 1))
-                .map(|s| s.leading_space).sum::<f32>() + (at - text[..at].rfind('\n').map_or(0, |i| i + 1)) as f32 * 16.0 * inkline::style::LETTER;
+                .map(|s| s.leading_space).sum::<f32>() + letters(&text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at]) * 16.0 * inkline::style::LETTER;
             let same = |a: f32, b: f32| assert!((a - b).abs() < 0.1, "{a} {b}");
             if right { same(x(text.find("1\n").unwrap()), x(text.find("2\n").unwrap())) }
             else { for cell in ["Ctrl+Shift+F", "a \\|"] { same(x(text.find("Keys").unwrap()), x(text.find(cell).unwrap())) } }

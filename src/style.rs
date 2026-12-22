@@ -82,6 +82,8 @@ pub struct View<'a> {
     pub folds: &'a BTreeSet<usize>,
     /// How large a picture is, once that is known.
     pub picture: &'a dyn Fn(&str) -> Option<[f32; 2]>,
+    /// How many letters wide a piece of text is drawn: emoji and joining marks aren't one letter each.
+    pub letters: &'a dyn Fn(&str) -> f32,
     /// Pieces to highlight, such as search results.
     pub found: &'a [Span],
 }
@@ -217,7 +219,7 @@ fn wrap(cell: &[(char, u8)], width: usize) -> Vec<Line> {
     }).collect()
 }
 
-fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment]) -> Vec<(usize, usize)> {
+fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment], letters: &dyn Fn(&str) -> f32) -> Vec<(usize, f32)> {
     // Every cell with the spaces around it: from one `|` to the next.
     let split = |row: &Span| {
         let mut edges = pipes(text, row);
@@ -226,25 +228,25 @@ fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment]) ->
         if *edges.last().expect("one was added") < row.end { edges.push(row.end + 1) }
         edges.windows(2).map(|w| w[0]..w[1] - 1).collect::<Vec<_>>()
     };
-    let wide = |cell: &Span| text[cell.clone()].chars().count();
+    let wide = |cell: &Span| letters(&text[cell.clone()]);
     let lines: Vec<Vec<Span>> = rows.iter().map(|r| &r.span).chain([divider]).map(split).collect();
-    let widths: Vec<usize> = (0..align.len()).map(|i| lines.iter().filter_map(|l| l.get(i)).map(wide).max().unwrap_or(0)).collect();
+    let widths: Vec<f32> = (0..align.len()).map(|i| lines.iter().filter_map(|l| l.get(i)).map(wide).fold(0.0, f32::max)).collect();
     let mut gaps = vec![];
     for (index, line) in lines.iter().enumerate() {
         for ((cell, width), side) in line.iter().zip(&widths).zip(align) {
             let room = width - wide(cell);
             let body = &text[cell.clone()];
             let start = cell.end - body.trim_start().len();
-            let before = match side { _ if index == rows.len() || start == cell.end => 0, Alignment::Right => room, Alignment::Center => room / 2, _ => 0 };
-            gaps.extend([(start, before), (cell.end, room - before)].into_iter().filter(|(_, n)| *n > 0));
+            let before = match side { _ if index == rows.len() || start == cell.end => 0.0, Alignment::Right => room, Alignment::Center => room / 2.0, _ => 0.0 };
+            gaps.extend([(start, before), (cell.end, room - before)].into_iter().filter(|(_, n)| *n > 0.01));
         }
     }
     gaps
 }
 
 /// Where each letter of a line lands, in letters, once the columns are lined up.
-fn column(text: &str, gaps: &[(usize, usize)], line: &Span, at: usize) -> usize {
-    text[line.start..at].chars().count() + gaps.iter().filter(|(g, _)| *g >= line.start && *g <= at).map(|(_, n)| n).sum::<usize>()
+fn column(text: &str, gaps: &[(usize, f32)], line: &Span, at: usize, letters: &dyn Fn(&str) -> f32) -> f32 {
+    letters(&text[line.start..at]) + gaps.iter().filter(|(g, _)| *g >= line.start && *g <= at).map(|(_, n)| n).sum::<f32>()
 }
 
 pub fn style(text: &str, elements: &[Element], view: &View) -> Styled {
@@ -526,8 +528,8 @@ impl Styler<'_> {
         if !s.tables { return }
         let lines = lines_in(text, span);
         // A table wider than the page gets smaller letters, because wrapped rows can't be read.
-        let mut gaps = column_gaps(text, rows, divider, align);
-        let widest = lines.iter().map(|l| column(text, &gaps, l, l.end)).max().unwrap_or(0) as f32 * self.letter;
+        let mut gaps = column_gaps(text, rows, divider, align, view.letters);
+        let widest = lines.iter().map(|l| column(text, &gaps, l, l.end, view.letters)).fold(0.0, f32::max) * self.letter;
         // A table a little too wide gets smaller letters; a much wider one keeps them readable and wraps.
         let fit = view.width / widest * 0.98;
         let scale = if fit < 1.0 && fit >= 0.85 { fit } else { 1.0 };
@@ -538,7 +540,7 @@ impl Styler<'_> {
         if (widest * scale > view.width || pictures) && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows); return }
         let wrapped = widest * scale > view.width;
         if wrapped && let Some(head) = rows.first() { self.wrap_columns(&lines, &mut gaps, head, rows, wide) }
-        self.out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n as f32 * wide)));
+        self.out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n * wide)));
         let editing = visibility(text, view.cursor, span, None) != Seen::Rendered;
         if visibility(text, view.cursor, divider, None) == Seen::Rendered {
             self.out.ops.push((divider.clone(), if editing { Op::Fade(s.ghost_opacity) } else { Op::Blank }));
@@ -594,14 +596,14 @@ impl Styler<'_> {
     }
 
     /// The lined-up columns that fit stay lined up; a row wraps under the first column that doesn't fit.
-    fn wrap_columns(&mut self, lines: &[Span], gaps: &mut Vec<(usize, usize)>, head: &Row, rows: &[Row], wide: f32) {
-        let text = self.text;
-        let fits = pipes(text, &head.span).into_iter().map(|p| column(text, gaps, &head.span, p)).take_while(|c| *c as f32 * wide < self.view.width * 0.6).last().unwrap_or(0);
+    fn wrap_columns(&mut self, lines: &[Span], gaps: &mut Vec<(usize, f32)>, head: &Row, rows: &[Row], wide: f32) {
+        let (text, letters) = (self.text, self.view.letters);
+        let fits = pipes(text, &head.span).into_iter().map(|p| column(text, gaps, &head.span, p, letters)).take_while(|c| c * wide < self.view.width * 0.6).last().unwrap_or(0.0);
         let line_of = |at: usize| lines.iter().find(|l| l.start <= at && at <= l.end).cloned().unwrap_or(at..at);
-        let keep: Vec<bool> = gaps.iter().map(|(at, _)| column(text, gaps, &line_of(*at), *at) <= fits).collect();
+        let keep: Vec<bool> = gaps.iter().map(|(at, _)| column(text, gaps, &line_of(*at), *at, letters) <= fits).collect();
         let mut keep = keep.into_iter();
         gaps.retain(|_| keep.next().unwrap_or(false));
-        for row in rows { self.out.hangs.push((row.span.start, (fits + 2) as f32 * wide)) }
+        for row in rows { self.out.hangs.push((row.span.start, (fits + 2.0) * wide)) }
     }
 
     /// Makes the head bold and hides the `|` signs, and finds where the head's alignment signs go.
