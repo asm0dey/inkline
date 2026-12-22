@@ -2,6 +2,7 @@
 //! The text itself is never changed.
 
 use std::{collections::BTreeSet, rc::Rc};
+use unicode_width::UnicodeWidthChar;
 use eframe::egui::{
     Color32, CornerRadius, FontId, Margin, Stroke,
     text::{ByteIndex, LayoutJob, LayoutSection, TextFormat},
@@ -228,10 +229,11 @@ fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment], le
         if *edges.last().expect("one was added") < row.end { edges.push(row.end + 1) }
         edges.windows(2).map(|w| w[0]..w[1] - 1).collect::<Vec<_>>()
     };
-    let wide = |cell: &Span| letters(&text[cell.clone()]);
+    let pads = pads(text, rows.iter().map(|r| &r.span).chain([divider]), letters);
+    let wide = |cell: &Span| letters(&text[cell.clone()]) + pads.iter().filter(|(at, _)| *at > cell.start && *at <= cell.end).map(|(_, n)| n).sum::<f32>();
     let lines: Vec<Vec<Span>> = rows.iter().map(|r| &r.span).chain([divider]).map(split).collect();
     let widths: Vec<f32> = (0..align.len()).map(|i| lines.iter().filter_map(|l| l.get(i)).map(wide).fold(0.0, f32::max)).collect();
-    let mut gaps = vec![];
+    let mut gaps = pads.clone();
     for (index, line) in lines.iter().enumerate() {
         for ((cell, width), side) in line.iter().zip(&widths).zip(align) {
             let room = width - wide(cell);
@@ -241,7 +243,23 @@ fn column_gaps(text: &str, rows: &[Row], divider: &Span, align: &[Alignment], le
             gaps.extend([(start, before), (cell.end, room - before)].into_iter().filter(|(_, n)| *n > 0.01));
         }
     }
+    // A sign's room and a cell's padding can fall on one spot: they add up.
+    gaps.sort_by_key(|(at, _)| *at);
+    gaps.dedup_by(|later, kept| if later.0 == kept.0 { kept.1 += later.1; true } else { false });
     gaps
+}
+
+/// Room after each sign a font draws narrower than a terminal would, such as ✅ drawn one letter wide:
+/// tables written for terminals count those as two letters and line up the text after them.
+fn pads<'a>(text: &str, lines: impl Iterator<Item = &'a Span>, letters: &dyn Fn(&str) -> f32) -> Vec<(usize, f32)> {
+    lines.flat_map(|line| text[line.clone()].char_indices().map(move |(i, c)| (line.start + i, c)))
+        .filter(|(_, c)| !c.is_ascii())
+        .filter_map(|(at, c)| {
+            let after = at + c.len_utf8();
+            let room = UnicodeWidthChar::width(c).unwrap_or(0) as f32 - letters(&text[at..after]);
+            (room > 0.01).then_some((after, room))
+        })
+        .collect()
 }
 
 /// Where each letter of a line lands, in letters, once the columns are lined up.

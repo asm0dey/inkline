@@ -119,16 +119,23 @@ fn diagrams_take_the_place_of_their_source() {
 #[test]
 fn unpadded_tables_line_up() {
     let on = Settings { tables: true, ..Default::default() };
-    for (text, right) in [("| Action | Keys |\n| --- | --- |\n| Find | Ctrl+Shift+F |\n| Split right | a \\| b |\n\n", false), ("a|b\n-|-:\nlong one|1\nx|22\n\n", true),
-        ("| Q | Keys |\n|---|---|\n| ⚠️ bad | Ctrl+Shift+F |\n| 💀 worst | a \\| b |\n\n", false)] {
+    // Each table, and pieces of it that must start at one spot.
+    for (text, same_spot) in [
+        ("| Action | Keys |\n| --- | --- |\n| Find | Ctrl+Shift+F |\n| Split right | a \\| b |\n\n", [("Keys", "Ctrl+Shift+F"), ("Keys", "a \\|")]),
+        ("a|b\n-|-:\nlong one|1\nx|22\n\n", [("1\n", "2\n"), ("1\n", "2\n")]),
+        ("| Q | Keys |\n|---|---|\n| ⚠️ bad | Ctrl+Shift+F |\n| 💀 worst | a \\| b |\n\n", [("Keys", "Ctrl+Shift+F"), ("Keys", "a \\|")]),
+        // Written for a terminal, where ✅ takes two letters and ⚠️ one: the words after them line up.
+        ("| Quality | Win |\n|---|---|\n| ⚠️  bad | 52% |\n| ✅ good | 97% |\n\n", [("bad", "good"), ("52%", "97%")]),
+    ] {
         with(text, text.len(), &on, &BTreeSet::new(), |styled, view| {
             let job = job(text, styled, view);
             // Where a letter lands: letters are as wide as `letters` says, and sections can add room in front.
             let x = |at: usize| job.sections.iter().take_while(|s| s.byte_range.start.0 <= at).filter(|s| s.byte_range.start.0 >= text[..at].rfind('\n').map_or(0, |i| i + 1))
                 .map(|s| s.leading_space).sum::<f32>() + letters(&text[text[..at].rfind('\n').map_or(0, |i| i + 1)..at]) * 16.0 * inkline::style::LETTER;
-            let same = |a: f32, b: f32| assert!((a - b).abs() < 0.1, "{a} {b}");
-            if right { same(x(text.find("1\n").unwrap()), x(text.find("2\n").unwrap())) }
-            else { for cell in ["Ctrl+Shift+F", "a \\|"] { same(x(text.find("Keys").unwrap()), x(text.find(cell).unwrap())) } }
+            for (a, b) in same_spot {
+                let (a, b) = (x(text.find(a).unwrap()), x(text.rfind(b).unwrap()));
+                assert!((a - b).abs() < 0.1, "{text}: {a} {b}");
+            }
         });
     }
 }
