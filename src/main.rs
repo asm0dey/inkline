@@ -570,18 +570,18 @@ impl App {
         self.rematch(folder.as_deref());
         let goto = self.goto.as_mut()?;
         let mut chosen = None;
-        let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+        let (step, enter) = list_keys(ctx);
         let modal = Modal::new(Id::unique("go to a file")).show(ctx, |ui| {
             ui.set_width(520.0);
             let field = ui.add(TextEdit::singleline(&mut goto.words).hint_text("Type letters from a file's name, in order").desired_width(f32::INFINITY));
             field.request_focus();
             if field.changed() { goto.at = 0; ctx.request_repaint() }
             if goto.shown.is_empty() { ui.label(RichText::new(nothing_found(folder.is_some(), &goto.words)).color(p.soft)); return }
-            goto.at = (goto.at + goto.shown.len() + usize::from(down) - usize::from(up)) % goto.shown.len();
+            goto.at = moved(goto.at, step, goto.shown.len());
             ScrollArea::vertical().max_height(380.0).show(ui, |ui| for (index, path) in goto.shown.iter().enumerate() {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let row = ui.add(Button::selectable(index == goto.at, &*name).shortcut_text(RichText::new(place(folder.as_deref(), path)).color(p.soft)).min_size(vec2(ui.available_width(), 28.0)));
-                if index == goto.at && (up || down) { row.scroll_to_me(None) }
+                if index == goto.at && step != 0 { row.scroll_to_me(None) }
                 if row.clicked() || (enter && index == goto.at) { chosen = Some(path.clone()) }
             });
         });
@@ -592,7 +592,7 @@ impl App {
     fn command_list(&mut self, ctx: &Context, p: &Palette) -> Option<Command> {
         let (words, at) = self.palette.as_mut()?;
         let mut chosen = None;
-        let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+        let (step, enter) = list_keys(ctx);
         let modal = Modal::new(Id::unique("commands")).show(ctx, |ui| {
             ui.set_width(440.0);
             let field = ui.add(TextEdit::singleline(words).hint_text("What do you want to do?").desired_width(f32::INFINITY));
@@ -601,11 +601,11 @@ impl App {
             let lower = words.to_lowercase();
             let shown: Vec<_> = COMMANDS.iter().filter(|(c, title, _)| *c != Command::Palette && lower.split_whitespace().all(|w| title.to_lowercase().contains(w))).collect();
             if shown.is_empty() { ui.label(RichText::new("No command matches.").color(p.soft)); return }
-            *at = (*at + shown.len() + usize::from(down) - usize::from(up)) % shown.len();
+            *at = moved(*at, step, shown.len());
             ScrollArea::vertical().max_height(380.0).show(ui, |ui| for (index, (command, title, shortcut)) in shown.iter().enumerate() {
                 let keys = shortcut.map(|k| ctx.format_shortcut(&k)).unwrap_or_default();
                 let row = ui.add(Button::selectable(index == *at, *title).shortcut_text(keys).min_size(vec2(ui.available_width(), 28.0)));
-                if index == *at && (up || down) { row.scroll_to_me(None) }
+                if index == *at && step != 0 { row.scroll_to_me(None) }
                 if row.clicked() || (enter && index == *at) { chosen = Some(*command) }
             });
         });
@@ -1061,6 +1061,20 @@ fn place(folder: Option<&Path>, path: &Path) -> String {
     path.parent().map(|dir| shown_path(folder, dir)).unwrap_or_default()
 }
 
+/// How far a list's highlight moves this frame: a row for each arrow, ten for each PageUp or PageDown; and whether Enter was pressed.
+fn list_keys(ctx: &Context) -> (isize, bool) {
+    ctx.input_mut(|i| {
+        let mut count = |key, by: isize| i.count_and_consume_key(Modifiers::NONE, key) as isize * by;
+        let step = count(Key::ArrowDown, 1) - count(Key::ArrowUp, 1) + count(Key::PageDown, 10) - count(Key::PageUp, 10);
+        (step, i.consume_key(Modifiers::NONE, Key::Enter))
+    })
+}
+
+/// The highlighted row after moving `step` rows in a list of `len`: single rows wrap around, pages stop at the ends.
+fn moved(at: usize, step: isize, len: usize) -> usize {
+    if step.abs() == 1 { (at + len).wrapping_add_signed(step) % len } else { at.saturating_add_signed(step).min(len - 1) }
+}
+
 /// What the finder says when it has nothing to list.
 fn nothing_found(folder: bool, words: &str) -> &'static str {
     if folder || !words.is_empty() { "No file matches." } else { "Open a folder to find its files here." }
@@ -1173,7 +1187,13 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use super::{Doc, Tree, best_matches, untitled};
+    use super::{Doc, Tree, best_matches, moved, untitled};
+
+    #[test]
+    fn lists_wrap_by_rows_and_stop_by_pages() {
+        assert_eq!((moved(0, -1, 5), moved(4, 1, 5), moved(2, 0, 5)), (4, 0, 2));
+        assert_eq!((moved(3, 10, 5), moved(3, -10, 5), moved(0, 10, 30)), (4, 0, 10));
+    }
 
     #[test]
     fn the_finder_ranks_names_above_folders() {

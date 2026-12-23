@@ -49,6 +49,8 @@ pub struct Page {
     parsed: (String, Rc<Vec<Element>>),
     cache: Option<(Key, LayoutJob, Rc<Styled>)>,
     jump: Option<Span>,
+    /// While paging: how far below the top of the view the cursor stays.
+    kept: Option<f32>,
     moved_at: f64,
     copied: Option<(usize, f64)>,
 }
@@ -58,7 +60,7 @@ struct Row { start: usize, line: Option<usize> }
 impl Page {
     pub fn new(text: String, id: Id) -> Self {
         let parsed = (text.clone(), Rc::new(parse(&text)));
-        Self { text, id, cursor: 0, folds: BTreeSet::new(), folded_once: false, settled: None, parsed, cache: None, jump: None, moved_at: 0.0, copied: None }
+        Self { text, id, cursor: 0, folds: BTreeSet::new(), folded_once: false, settled: None, parsed, cache: None, jump: None, kept: None, moved_at: 0.0, copied: None }
     }
 
     pub fn elements(&mut self) -> Rc<Vec<Element>> {
@@ -122,8 +124,15 @@ impl Page {
         let styled = self.cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
         let canvas = Canvas { galley, at: output.galley_pos, rows: rows(galley, &self.text), text: &self.text, setup, clip: ui.clip_rect() };
 
+        let paged = self.page_keys(ui, &canvas, &output, cursor);
         let rect = canvas.cursor(cursor);
-        if self.jump.take().is_some() { ui.scroll_to_rect(rect.expand2(vec2(0.0, setup.size * 4.0)), None) }
+        if self.jump.take().is_some() {
+            match self.kept.take() {
+                Some(below) => ui.scroll_to_rect_animation(Rect::from_min_size(pos2(rect.left(), rect.top() - below), vec2(0.0, 1.0)), Some(egui::Align::Min), egui::style::ScrollAnimation::none()),
+                None => ui.scroll_to_rect(rect.expand2(vec2(0.0, setup.size * 4.0)), None),
+            }
+        }
+        if let Some((span, below)) = paged { (self.jump, self.kept) = (Some(span), Some(below)) }
         if response.has_focus() && ui.input(|i| i.focused) {
             egui::text_selection::visuals::paint_text_cursor(ui, &ui.painter_at(response.rect.expand(2.0)), rect, now - self.moved_at);
         }
@@ -154,6 +163,27 @@ impl Page {
     fn fold_collapsed(&mut self, elements: &[Element]) {
         self.folds = elements.iter().filter(|e| matches!(&e.kind, Kind::Quote { callout: Some(c), .. } if c.collapsed)
             && callout_body(&self.text, e).is_some_and(|body| !(self.cursor > body.start && self.cursor <= body.end))).map(|e| e.span.start).collect();
+    }
+
+    /// PageUp and PageDown scroll a screen, carrying the cursor along when the text has it; Shift selects.
+    fn page_keys(&self, ui: &mut Ui, canvas: &Canvas, output: &TextEditOutput, cursor: usize) -> Option<(Span, f32)> {
+        // Not while another field (find, a list) has the keys.
+        if !ui.ctx().memory(|m| m.focused().is_none_or(|f| f == self.id)) { return None }
+        let (pages, shift) = ui.input_mut(|i| {
+            let mut count = |key| i.count_and_consume_key(egui::Modifiers::NONE, key) as f32;
+            (count(egui::Key::PageDown) - count(egui::Key::PageUp), i.modifiers.shift)
+        });
+        if pages == 0.0 { return None }
+        let step = pages * (ui.clip_rect().height() - canvas.setup.size * 3.0).max(canvas.setup.size);
+        let spot = canvas.cursor(cursor).center() + vec2(0.0, step) - output.galley_pos;
+        if !output.response.response.has_focus() {
+            ui.scroll_with_delta_animation(vec2(0.0, -step), egui::style::ScrollAnimation::none());
+            return None;
+        }
+        let to = byte_at(&self.text, output.galley.cursor_from_pos(spot).index.0);
+        let from = if shift { output.state.cursor.char_range().map_or(cursor, |r| byte_at(&self.text, r.secondary.index.0)) } else { to };
+        ui.ctx().request_repaint();
+        Some((from..to, canvas.cursor(cursor).top() - canvas.clip.top()))
     }
 
     /// Puts the selection where `select` or `replace` asked for it.
