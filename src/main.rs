@@ -476,7 +476,7 @@ impl App {
         let mut chosen = None;
         let (mut open, mut close) = (None, false);
         ui.add_space(4.0);
-        ui.horizontal(|ui| for (words, command) in [("New", Command::New), ("Open", Command::Open), ("Folder", Command::OpenFolder), ("Save", Command::Save)] {
+        ui.horizontal(|ui| for (words, command) in [("🗋 New", Command::New), ("🗁 Open", Command::Open), ("🗀 Folder", Command::OpenFolder), ("💾 Save", Command::Save)] {
             if ui.button(words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
         });
         ui.add_space(8.0);
