@@ -12,6 +12,15 @@
       "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
       "matchStrings": ["(?<depName>[a-z][a-z0-9-]*)==(?<currentValue>[0-9][0-9.]*)"],
       "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "description": "The Mac signing tool and its checksum",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["SIGNER: (?<currentValue>\\S+)\\s+SIGNER_SHA256: (?<currentDigest>[a-f0-9]{64})"],
+      "depNameTemplate": "indygreg/apple-platform-rs",
+      "datasourceTemplate": "github-release-attachments",
+      "versioningTemplate": "regex:^apple-codesign/(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$"
     }
   ]
 }
