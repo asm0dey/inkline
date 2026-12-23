@@ -480,18 +480,10 @@ impl App {
             if ui.button(words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
         });
         ui.add_space(8.0);
-        if let Some(folder) = &self.folder {
-            let name = ui.add(egui::Label::new(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong()).sense(egui::Sense::click()));
-            name.on_hover_text("Right-click to close this folder").context_menu(|ui| if ui.button("Close folder").clicked() { close = true });
-            let here = self.docs[self.active].path.as_deref();
-            ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
-                if folder.tree.is_empty() {
-                    let words = if folder.scan.is_some() { "Looking for files…" } else { "No Markdown or text files in this folder." };
-                    ui.label(RichText::new(words).color(p.soft));
-                }
-                tree(ui, &folder.tree, here, p, &mut open);
-            });
-        } else { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
+        match &self.folder {
+            Some(folder) => folder_panel(ui, folder, self.docs[self.active].path.as_deref(), p, &mut open, &mut close),
+            None => { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button(if self.folder.is_some() { "Open another folder" } else { "Open folder" }).clicked() { chosen = Some(Command::OpenFolder) }
@@ -947,6 +939,19 @@ impl App {
 }
 
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
+/// The open folder's name, with its right-click menu, and its files.
+fn folder_panel(ui: &mut Ui, folder: &Folder, here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>, close: &mut bool) {
+    let name = ui.add(egui::Label::new(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong()).sense(egui::Sense::click()));
+    name.on_hover_text("Right-click to close this folder").context_menu(|ui| if ui.button("Close folder").clicked() { *close = true });
+    ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+        if folder.tree.is_empty() {
+            let words = if folder.scan.is_some() { "Looking for files…" } else { "No Markdown or text files in this folder." };
+            ui.label(RichText::new(words).color(p.soft));
+        }
+        tree(ui, &folder.tree, here, p, open);
+    });
+}
+
 /// The first name no open, never-saved document has: closing them frees their names again.
 fn untitled(docs: &[Doc]) -> String {
     let taken = |name: &str| docs.iter().any(|d| d.path.is_none() && d.name == name);
