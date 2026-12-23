@@ -125,7 +125,6 @@ struct App {
     docs: Vec<Doc>,
     active: usize,
     made: u64,
-    untitled: usize,
     folder: Option<Folder>,
     files_open: bool,
     presenting: bool,
@@ -169,7 +168,7 @@ impl App {
         install_fonts(&cc.egui_ctx, settings.font.as_deref());
         let font = Some(settings.font.clone());
         let mut app = Self {
-            settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, untitled: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
+            settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
             palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
@@ -356,8 +355,7 @@ impl App {
     fn run(&mut self, ctx: &Context, frame: &eframe::Frame, command: Command) {
         // New runs first: closing the last document calls it with no docs left to index.
         if matches!(command, Command::New) {
-            self.untitled += 1;
-            let name = if self.untitled == 1 { "Untitled.md".into() } else { format!("Untitled {}.md", self.untitled) };
+            let name = untitled(&self.docs);
             self.add(&name, None, String::new(), Encoding::default());
             return;
         }
@@ -476,14 +474,15 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) -> Option<Command> {
         let mut chosen = None;
-        let mut open = None;
+        let (mut open, mut close) = (None, false);
         ui.add_space(4.0);
         ui.horizontal(|ui| for (words, command) in [("New", Command::New), ("Open", Command::Open), ("Save", Command::Save)] {
             if ui.button(words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
         });
         ui.add_space(8.0);
         if let Some(folder) = &self.folder {
-            ui.label(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong());
+            let name = ui.add(egui::Label::new(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong()).sense(egui::Sense::click()));
+            name.on_hover_text("Right-click to close this folder").context_menu(|ui| if ui.button("Close folder").clicked() { close = true });
             let here = self.docs[self.active].path.as_deref();
             ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
                 if folder.tree.is_empty() {
@@ -494,7 +493,11 @@ impl App {
             });
         } else { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
         ui.add_space(4.0);
-        if ui.button(if self.folder.is_some() { "Open another folder" } else { "Open folder" }).clicked() { chosen = Some(Command::OpenFolder) }
+        ui.horizontal(|ui| {
+            if ui.button(if self.folder.is_some() { "Open another folder" } else { "Open folder" }).clicked() { chosen = Some(Command::OpenFolder) }
+            if self.folder.is_some() && ui.button("Close folder").clicked() { close = true }
+        });
+        if close { self.folder = None }
         if let Some(path) = open { self.open(ui.ctx(), &path) }
         chosen
     }
@@ -944,6 +947,12 @@ impl App {
 }
 
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
+/// The first name no open, never-saved document has: closing them frees their names again.
+fn untitled(docs: &[Doc]) -> String {
+    let taken = |name: &str| docs.iter().any(|d| d.path.is_none() && d.name == name);
+    (1..).map(|n| if n == 1 { "Untitled.md".to_string() } else { format!("Untitled {n}.md") }).find(|n| !taken(n)).expect("names never run out")
+}
+
 fn tree(ui: &mut Ui, node: &Tree, here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>) {
     for (sub, inside) in &node.folders {
         egui::CollapsingHeader::new(sub.file_name().unwrap_or_default().to_string_lossy()).id_salt(sub)
@@ -1035,7 +1044,16 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use super::Tree;
+    use super::{Doc, Tree, untitled};
+
+    #[test]
+    fn new_documents_take_the_first_free_untitled_name() {
+        let doc = |id, name: &str, path: Option<&str>| Doc::new(id, name, path.map(PathBuf::from), String::new(), Default::default());
+        assert_eq!(untitled(&[]), "Untitled.md");
+        assert_eq!(untitled(&[doc(1, "Untitled.md", None), doc(2, "Untitled 3.md", None)]), "Untitled 2.md");
+        // A saved file that happens to be called that doesn't hold the name.
+        assert_eq!(untitled(&[doc(1, "Untitled.md", Some("/notes/Untitled.md"))]), "Untitled.md");
+    }
 
     #[test]
     fn a_tree_groups_files_by_folder() {
