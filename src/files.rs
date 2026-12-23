@@ -78,3 +78,41 @@ pub fn percent_decode(text: &str) -> String {
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
+
+/// How well `query` matches `path` with its letters in order but not necessarily together, as file finders do;
+/// `None` when it doesn't. Letters are matched from the end, so the file's own name wins over its folders,
+/// and letters that follow each other, start a word or sit in the file's name score more.
+pub fn fuzzy(query: &str, path: &str) -> Option<i64> {
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let text: Vec<char> = path.chars().map(low).collect();
+    let name = text.iter().rposition(|c| matches!(c, '/' | '\\')).map_or(0, |i| i + 1);
+    let (mut score, mut end, mut next) = (0, text.len(), None);
+    for wanted in query.chars().rev().filter(|c| !c.is_whitespace()).map(low) {
+        let at = text[..end].iter().rposition(|&c| c == wanted)?;
+        score += 1;
+        if next == Some(at + 1) { score += 5 }
+        if at == 0 || matches!(text[at - 1], '/' | '\\' | '_' | '-' | '.' | ' ') { score += 3 }
+        if at >= name { score += 2 }
+        (next, end) = (Some(at), at);
+    }
+    // Among equal matches, shorter paths first.
+    Some(score * 1000 - text.len() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy;
+
+    #[test]
+    fn fuzzy_matches_letters_in_order() {
+        assert!(fuzzy("rdm", "docs/README.md").is_some());
+        assert!(fuzzy("mdr", "docs/README.md").is_none());
+        assert!(fuzzy("", "a.md").is_some());
+        // The file's own name beats the same letters spread over folders.
+        assert!(fuzzy("readme", "docs/readme.md") > fuzzy("readme", "r/e/a/d/m/e.md"));
+        // Letters together beat letters apart.
+        assert!(fuzzy("plan", "notes/plan.md") > fuzzy("plan", "notes/pale-tan.md"));
+        // Capitals don't matter.
+        assert_eq!(fuzzy("README", "x/readme.md"), fuzzy("readme", "x/readme.md"));
+    }
+}

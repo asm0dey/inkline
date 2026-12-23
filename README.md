@@ -30,6 +30,7 @@ changes when you change it.
 **Tidy up**
 - Line up tables, or put one sentence on each line so that changes are easy to compare.
 - Find and replace.
+- **Go to a file** (Ctrl+P): type a few letters of its name, in order, to jump to any file in the open folder.
 
 **Keep it yours**
 - Files keep their line endings. If another program changed a file, Inkline asks before saving over it.
@@ -87,6 +88,7 @@ To make your own, see [Make a theme](https://github.com/asm0dey/inkline/blob/mai
 | Commands | Ctrl+Shift+P |
 | New / open / save | Ctrl+N / Ctrl+O / Ctrl+S |
 | Open a folder | Ctrl+Shift+O |
+| Go to a file in the folder | Ctrl+P |
 | Show or hide files | Ctrl+\ |
 | Find and replace | Ctrl+F |
 | Tick a task | Ctrl+Enter |

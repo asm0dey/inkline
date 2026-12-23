@@ -39,15 +39,16 @@ impl Doc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Command { New, Open, OpenFolder, Save, SaveAs, Close, Rendering, Task, Tables, Sentences, Present, Find, FoldAll, UnfoldAll, Files, Larger, Smaller, Settings, Palette }
+enum Command { New, Open, GoTo, OpenFolder, Save, SaveAs, Close, Rendering, Task, Tables, Sentences, Present, Find, FoldAll, UnfoldAll, Files, Larger, Smaller, Settings, Palette }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 const BOTH: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> { Some(KeyboardShortcut::new(modifiers, key)) }
 
-const COMMANDS: [(Command, &str, Option<KeyboardShortcut>); 19] = [
+const COMMANDS: [(Command, &str, Option<KeyboardShortcut>); 20] = [
     (Command::New, "New document", key(CTRL, Key::N)),
     (Command::Open, "Open a file", key(CTRL, Key::O)),
+    (Command::GoTo, "Go to a file", key(CTRL, Key::P)),
     (Command::OpenFolder, "Open a folder", key(BOTH, Key::O)),
     (Command::Save, "Save", key(CTRL, Key::S)),
     (Command::SaveAs, "Save as a new file", key(BOTH, Key::S)),
@@ -101,6 +102,11 @@ impl Tree {
     }
 
     fn is_empty(&self) -> bool { self.folders.is_empty() && self.files.is_empty() }
+
+    fn all(&self, out: &mut Vec<PathBuf>) {
+        for (_, inside) in &self.folders { inside.all(out) }
+        out.extend(self.files.iter().cloned());
+    }
 }
 
 /// Lists a folder on another thread: a big project takes seconds, and the window must not stop for them.
@@ -113,6 +119,10 @@ fn scan(ctx: &Context, path: &Path) -> Receiver<Tree> {
     });
     receiver
 }
+
+/// "Go to a file": what was typed, the highlighted row, and the best matches for `matched`, the words they were found for.
+#[derive(Default)]
+struct GoTo { words: String, at: usize, shown: Vec<PathBuf>, matched: Option<String> }
 
 #[derive(Default)]
 struct Search { text: String, with: String, at: usize, focus: bool }
@@ -133,6 +143,7 @@ struct App {
     given_up: BTreeSet<u64>,
     quitting: bool,
     palette: Option<(String, usize)>,
+    goto: Option<GoTo>,
     settings_open: bool,
     search: Option<Search>,
     toast: Option<(String, f64)>,
@@ -169,7 +180,7 @@ impl App {
         let font = Some(settings.font.clone());
         let mut app = Self {
             settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
-            palette: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
+            palette: None, goto: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
         // Started with nothing named, it opens what was open last time; checks always start the same way.
@@ -417,13 +428,14 @@ impl App {
             }
             Command::Settings => self.settings_open = true,
             Command::Palette => self.palette = Some((String::new(), 0)),
+            Command::GoTo => self.goto = Some(GoTo::default()),
         }
-        if !matches!(command, Command::Find | Command::Settings | Command::Palette) { self.focus = true }
+        if !matches!(command, Command::Find | Command::Settings | Command::Palette | Command::GoTo) { self.focus = true }
     }
 
     fn keys(&mut self, ctx: &Context, frame: &eframe::Frame) {
         // A question or list is waiting; nothing may change underneath it.
-        if self.ask.is_some() || self.palette.is_some() || self.settings_open { return }
+        if self.ask.is_some() || self.palette.is_some() || self.goto.is_some() || self.settings_open { return }
         let plus = key(CTRL, Key::Plus).map(|k| (Command::Larger, "", Some(k)));
         let mut all: Vec<_> = COMMANDS.into_iter().chain(plus).filter_map(|(c, _, k)| Some((c, k?))).collect();
         // Longer combinations first: Ctrl+S also matches while Shift is held.
@@ -533,6 +545,48 @@ impl App {
             (Ask::Changed(..), 1) => if reload(&mut self.docs[index]) { self.after(ctx, frame, id, then) } else { self.say(ctx, format!("{name} can't be read any more, so your version stays open.")) },
             _ => self.given_up.clear(),
         }
+    }
+
+    /// The open folder's files and every open document with a place on disk, once each.
+    fn findable(&self) -> Vec<PathBuf> {
+        let mut all = vec![];
+        if let Some(folder) = &self.folder { folder.tree.all(&mut all) }
+        for path in self.docs.iter().filter_map(|d| d.path.clone()) { if !all.contains(&path) { all.push(path) } }
+        all
+    }
+
+    /// Ranks the files again once the words typed have changed.
+    fn rematch(&mut self, folder: Option<&Path>) {
+        if !self.goto.as_ref().is_some_and(|g| g.matched.as_ref() != Some(&g.words)) { return }
+        let all = self.findable();
+        let Some(goto) = self.goto.as_mut() else { return };
+        goto.shown = best_matches(folder, all, &goto.words);
+        goto.matched = Some(goto.words.clone());
+    }
+
+    /// The "Go to a file" list; the file picked, once one is.
+    fn file_list(&mut self, ctx: &Context, p: &Palette) -> Option<PathBuf> {
+        let folder = self.folder.as_ref().map(|f| f.path.clone());
+        self.rematch(folder.as_deref());
+        let goto = self.goto.as_mut()?;
+        let mut chosen = None;
+        let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+        let modal = Modal::new(Id::unique("go to a file")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            let field = ui.add(TextEdit::singleline(&mut goto.words).hint_text("Type letters from a file's name, in order").desired_width(f32::INFINITY));
+            field.request_focus();
+            if field.changed() { goto.at = 0; ctx.request_repaint() }
+            if goto.shown.is_empty() { ui.label(RichText::new(nothing_found(folder.is_some(), &goto.words)).color(p.soft)); return }
+            goto.at = (goto.at + goto.shown.len() + usize::from(down) - usize::from(up)) % goto.shown.len();
+            ScrollArea::vertical().max_height(380.0).show(ui, |ui| for (index, path) in goto.shown.iter().enumerate() {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let row = ui.add(Button::selectable(index == goto.at, &*name).shortcut_text(RichText::new(place(folder.as_deref(), path)).color(p.soft)).min_size(vec2(ui.available_width(), 28.0)));
+                if index == goto.at && (up || down) { row.scroll_to_me(None) }
+                if row.clicked() || (enter && index == goto.at) { chosen = Some(path.clone()) }
+            });
+        });
+        if chosen.is_some() || modal.should_close() { self.goto = None; self.focus = true }
+        chosen
     }
 
     fn command_list(&mut self, ctx: &Context, p: &Palette) -> Option<Command> {
@@ -698,6 +752,7 @@ impl eframe::App for App {
 
         self.settings_window(&ctx, frame, &p);
         command = self.command_list(&ctx, &p).or(command);
+        if let Some(path) = self.file_list(&ctx, &p) { self.open(&ctx, &path) }
         self.question(&ctx, frame, &p);
         if let Some(command) = command { self.run(&ctx, frame, command) }
 
@@ -996,6 +1051,31 @@ fn folder_panel(ui: &mut Ui, folder: &Folder, here: Option<&Path>, p: &Palette, 
     });
 }
 
+/// A file's path as the finder matches and shows it: from the open folder when it is inside it.
+fn shown_path(folder: Option<&Path>, path: &Path) -> String {
+    folder.and_then(|f| path.strip_prefix(f).ok()).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+/// The folder a file sits in, as the finder shows it beside the name.
+fn place(folder: Option<&Path>, path: &Path) -> String {
+    path.parent().map(|dir| shown_path(folder, dir)).unwrap_or_default()
+}
+
+/// What the finder says when it has nothing to list.
+fn nothing_found(folder: bool, words: &str) -> &'static str {
+    if folder || !words.is_empty() { "No file matches." } else { "Open a folder to find its files here." }
+}
+
+/// The hundred files that match `words` best, best first.
+fn best_matches(folder: Option<&Path>, all: Vec<PathBuf>, words: &str) -> Vec<PathBuf> {
+    let mut scored: Vec<(i64, String, PathBuf)> = all.into_iter().filter_map(|path| {
+        let shown = shown_path(folder, &path);
+        Some((files::fuzzy(words, &shown)?, shown, path))
+    }).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(100).map(|(_, _, path)| path).collect()
+}
+
 /// The first name no open, never-saved document has: closing them frees their names again.
 fn untitled(docs: &[Doc]) -> String {
     let taken = |name: &str| docs.iter().any(|d| d.path.is_none() && d.name == name);
@@ -1093,7 +1173,18 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use super::{Doc, Tree, untitled};
+    use super::{Doc, Tree, best_matches, untitled};
+
+    #[test]
+    fn the_finder_ranks_names_above_folders() {
+        let folder = PathBuf::from("/notes");
+        let all = ["/notes/readme.md", "/notes/drafts/old.md", "/notes/road/map.md", "/elsewhere/ram.md"].map(PathBuf::from).to_vec();
+        let shown = best_matches(Some(&folder), all.clone(), "rd");
+        assert_eq!(shown.first(), Some(&PathBuf::from("/notes/readme.md")));
+        assert_eq!(shown.last(), Some(&PathBuf::from("/notes/drafts/old.md")));
+        assert_eq!(best_matches(Some(&folder), all.clone(), "").len(), 4);
+        assert!(best_matches(Some(&folder), all, "xyz").is_empty());
+    }
 
     #[test]
     fn new_documents_take_the_first_free_untitled_name() {
