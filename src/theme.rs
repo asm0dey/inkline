@@ -158,6 +158,8 @@ impl Palette {
             v.selection.bg_fill = self.select;
             v.selection.stroke = Stroke::new(1.0, self.ink);
             v.text_cursor.stroke = Stroke::new(2.0, self.accent);
+            // Anything that can be clicked shows the pointing hand.
+            v.interact_cursor = Some(egui::CursorIcon::PointingHand);
             let w = &mut v.widgets;
             for (widget, fill, text) in [
                 (&mut w.noninteractive, self.panel, self.ink), (&mut w.inactive, self.panel, self.ink),

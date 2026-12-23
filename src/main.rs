@@ -476,8 +476,8 @@ impl App {
         let mut chosen = None;
         let (mut open, mut close) = (None, false);
         ui.add_space(4.0);
-        ui.horizontal(|ui| for (words, command) in [("🗋 New", Command::New), ("🗁 Open", Command::Open), ("🗀 Folder", Command::OpenFolder), ("🖫 Save", Command::Save)] {
-            if ui.button(words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
+        ui.horizontal(|ui| for (icon, words, command) in [(Icon::New, "New", Command::New), (Icon::Open, "Open", Command::Open), (Icon::Folder, "Folder", Command::OpenFolder), (Icon::Save, "Save", Command::Save)] {
+            if icon_button(ui, icon, words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
         });
         ui.add_space(8.0);
         match &self.folder {
@@ -934,6 +934,47 @@ impl App {
 }
 
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
+#[derive(Clone, Copy)]
+enum Icon { New, Open, Folder, Save }
+
+/// A button with a small line drawing before its words, drawn in the words' colour so it follows the theme.
+fn icon_button(ui: &mut Ui, icon: Icon, words: &str) -> egui::Response {
+    let (side, gap, pad) = (14.0, 6.0, ui.spacing().button_padding);
+    let galley = egui::WidgetText::from(words).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+    let size = vec2(pad.x * 2.0 + side + gap + galley.size().x, (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), words));
+    if ui.is_rect_visible(rect) {
+        let look = ui.style().interact(&response);
+        ui.painter().rect(rect, look.corner_radius, look.weak_bg_fill, look.bg_stroke, egui::StrokeKind::Inside);
+        let spot = egui::Rect::from_center_size(egui::pos2(rect.left() + pad.x + side / 2.0, rect.center().y), vec2(side, side));
+        draw_icon(ui.painter(), spot, icon, egui::Stroke::new(1.3, look.text_color()));
+        ui.painter().galley(egui::pos2(spot.right() + gap, rect.center().y - galley.size().y / 2.0), galley, look.text_color());
+    }
+    response
+}
+
+/// Line drawings on a square, in shares of its side: a page, a page with a plus, a folder and a floppy disk.
+fn draw_icon(painter: &egui::Painter, spot: egui::Rect, icon: Icon, stroke: egui::Stroke) {
+    let at = |points: &[(f32, f32)]| points.iter().map(|&(x, y)| spot.lerp_inside(vec2(x, y))).collect::<Vec<_>>();
+    let open = |points: &[(f32, f32)]| { painter.add(egui::Shape::line(at(points), stroke)); };
+    let closed = |points: &[(f32, f32)]| { painter.add(egui::Shape::closed_line(at(points), stroke)); };
+    let page = || {
+        closed(&[(0.6, 0.05), (0.15, 0.05), (0.15, 0.95), (0.85, 0.95), (0.85, 0.3)]);
+        open(&[(0.6, 0.05), (0.6, 0.3), (0.85, 0.3)]);
+    };
+    match icon {
+        Icon::New => { page(); open(&[(0.5, 0.48), (0.5, 0.8)]); open(&[(0.34, 0.64), (0.66, 0.64)]) }
+        Icon::Open => { page(); open(&[(0.32, 0.55), (0.68, 0.55)]); open(&[(0.32, 0.75), (0.68, 0.75)]) }
+        Icon::Folder => closed(&[(0.05, 0.15), (0.4, 0.15), (0.5, 0.3), (0.95, 0.3), (0.95, 0.85), (0.05, 0.85)]),
+        Icon::Save => {
+            closed(&[(0.1, 0.1), (0.75, 0.1), (0.9, 0.25), (0.9, 0.9), (0.1, 0.9)]);
+            open(&[(0.3, 0.1), (0.3, 0.35), (0.68, 0.35), (0.68, 0.1)]);
+            open(&[(0.28, 0.9), (0.28, 0.6), (0.72, 0.6), (0.72, 0.9)]);
+        }
+    }
+}
+
 /// The open folder's name, with a cross that closes it, and its files.
 fn folder_panel(ui: &mut Ui, folder: &Folder, here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>, close: &mut bool) {
     ui.horizontal(|ui| {
