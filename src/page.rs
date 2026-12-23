@@ -3,7 +3,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Id, Pos2, Rect, Response, Sense, Shape, Stroke, TextBuffer, TextEdit, Ui, Vec2, WidgetInfo, Role,
-    load::{SizedTexture, TexturePoll}, pos2, text::{CCursor, CCursorRange, CharIndex, LayoutJob}, text_edit::{TextEditOutput, TextEditState}, vec2,
+    load::{SizedTexture, TexturePoll}, pos2, text::{CCursor, CCursorRange, CharIndex, LayoutJob, TextWrapping}, text_edit::{TextEditOutput, TextEditState}, vec2,
 };
 use crate::{
     diagrams::Drawing,
@@ -302,15 +302,33 @@ impl Canvas<'_> {
         let painter = ui.painter_at(bar);
         painter.rect_filled(bar, 0.0, p.page);
         painter.hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.line));
-        let (font, mut x, mut go) = (FontId::new(size, writing(true, false)), self.at.x, None);
-        for (k, &index) in path.iter().enumerate() {
-            if k > 0 { x += painter.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, " › ", font.clone(), p.soft).width() }
-            let (_, _, title) = heads[index];
-            let galley = ui.fonts_mut(|f| f.layout_no_wrap(self.text[title.clone()].trim().to_string(), font.clone(), p.heading));
+        let font = FontId::new(size, writing(true, false));
+        let line = |words: &str, colour: Color32, width: f32| {
+            let mut job = LayoutJob::simple_singleline(words.to_string(), font.clone(), colour);
+            job.wrap = TextWrapping::truncate_at_width(width);
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        let title = |index: usize| self.text[heads[index].2.clone()].trim();
+        let between = line(" › ", p.soft, f32::INFINITY).size().x;
+        let wide: Vec<f32> = path.iter().map(|&index| line(title(index), p.heading, f32::INFINITY).size().x).collect();
+        let first = sticky_fit(&wide, between, line("…", p.soft, f32::INFINITY).size().x, self.setup.width);
+        let (mut x, mut go) = (self.at.x, None);
+        let mut piece = |galley: Arc<Galley>, colour: Color32, x: f32, salt: usize, hint: String, to: usize| {
             let place = Rect::from_min_size(pos2(x, bar.center().y - galley.size().y / 2.0), galley.size());
-            if ui.interact(place, id.with(index), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() { go = Some(Action::Go(title.start)) }
-            painter.galley(place.min, galley, p.heading);
-            x = place.right();
+            let response = ui.interact(place, id.with(salt), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if response.on_hover_text(hint).clicked() { go = Some(Action::Go(to)) }
+            painter.galley(place.min, galley, colour);
+            place.right()
+        };
+        // The deepest headings matter most: the first ones give way to "…", which still names them and leads to them.
+        if first > 0 {
+            let hidden: Vec<&str> = path[..first].iter().map(|&index| title(index)).collect();
+            x = piece(line("…", p.soft, f32::INFINITY), p.soft, x, usize::MAX, hidden.join(" › "), heads[path[first - 1]].2.start);
+        }
+        for (k, &index) in path.iter().enumerate().skip(first) {
+            if k > 0 { x += painter.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, " › ", font.clone(), p.soft).width() }
+            let room = self.at.x + self.setup.width - x;
+            x = piece(line(title(index), p.heading, room), p.heading, x, index, title(index).to_string(), heads[index].2.start);
         }
         go
     }
@@ -638,6 +656,13 @@ fn svg_by_content(ctx: &egui::Context, uri: &str) -> Picture {
     }
 }
 
+/// The first of the headings `wide` that fit in `room` after a "…" standing for the ones before it;
+/// the last heading always shows, cut short if it must be.
+fn sticky_fit(wide: &[f32], between: f32, ellipsis: f32, room: f32) -> usize {
+    let needs = |first: usize| wide[first..].iter().sum::<f32>() + between * (wide.len() - first - 1) as f32 + if first > 0 { ellipsis + between } else { 0.0 };
+    (0..wide.len().saturating_sub(1)).find(|&first| needs(first) <= room).unwrap_or(wide.len().saturating_sub(1))
+}
+
 /// Which headings a sticky bar shows: of those above `top`, the last one and each heading it sits under.
 fn sticky_path(heads: &[(u8, f32)], top: f32) -> Vec<usize> {
     let mut path: Vec<usize> = vec![];
@@ -669,7 +694,7 @@ pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).ma
 
 #[cfg(test)]
 mod tests {
-    use super::{rows, shifted, sticky_path};
+    use super::{rows, shifted, sticky_fit, sticky_path};
     use eframe::egui;
 
     /// egui names a widget's hover hints after the widget, on their own layer; nothing on the page may share those names.
@@ -697,6 +722,16 @@ mod tests {
             }
         }
         assert!(hinted, "the pointer never rested on the link");
+    }
+
+    #[test]
+    fn sticky_headings_that_overflow_keep_the_deepest() {
+        // Headings 100, 100 and 50 wide, 10 between them, 10 for the "…".
+        assert_eq!(sticky_fit(&[100.0, 100.0, 50.0], 10.0, 10.0, 300.0), 0);
+        assert_eq!(sticky_fit(&[100.0, 100.0, 50.0], 10.0, 10.0, 200.0), 1);
+        assert_eq!(sticky_fit(&[100.0, 100.0, 50.0], 10.0, 10.0, 60.0), 2);
+        assert_eq!(sticky_fit(&[100.0, 100.0, 50.0], 10.0, 10.0, 5.0), 2);
+        assert_eq!(sticky_fit(&[500.0], 10.0, 10.0, 100.0), 0);
     }
 
     #[test]
