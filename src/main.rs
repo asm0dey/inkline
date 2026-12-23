@@ -476,7 +476,7 @@ impl App {
         let mut chosen = None;
         let (mut open, mut close) = (None, false);
         ui.add_space(4.0);
-        ui.horizontal(|ui| for (words, command) in [("New", Command::New), ("Open", Command::Open), ("Save", Command::Save)] {
+        ui.horizontal(|ui| for (words, command) in [("New", Command::New), ("Open", Command::Open), ("Folder", Command::OpenFolder), ("Save", Command::Save)] {
             if ui.button(words).on_hover_text(hint(ui.ctx(), command)).clicked() { chosen = Some(command) }
         });
         ui.add_space(8.0);
@@ -484,11 +484,6 @@ impl App {
             Some(folder) => folder_panel(ui, folder, self.docs[self.active].path.as_deref(), p, &mut open, &mut close),
             None => { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button(if self.folder.is_some() { "Open another folder" } else { "Open folder" }).clicked() { chosen = Some(Command::OpenFolder) }
-            if self.folder.is_some() && ui.button("Close folder").clicked() { close = true }
-        });
         if close { self.folder = None }
         if let Some(path) = open { self.open(ui.ctx(), &path) }
         chosen
@@ -939,11 +934,19 @@ impl App {
 }
 
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
-/// The open folder's name, with its right-click menu, and its files.
+/// The open folder's name, with a cross that closes it, and its files.
 fn folder_panel(ui: &mut Ui, folder: &Folder, here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>, close: &mut bool) {
-    let name = ui.add(egui::Label::new(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong()).sense(egui::Sense::click()));
-    name.on_hover_text("Right-click to close this folder").context_menu(|ui| if ui.button("Close folder").clicked() { *close = true });
-    ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+    ui.horizontal(|ui| {
+        // The cross first, from the right, so a long name is cut short instead of pushing it away.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add(Button::new("×").frame(false).min_size(vec2(20.0, 20.0))).on_hover_text("Close this folder").clicked() { *close = true }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let name = folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy();
+                ui.add(egui::Label::new(RichText::new(&*name).strong()).truncate()).on_hover_text(folder.path.to_string_lossy());
+            });
+        });
+    });
+    ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height()).show(ui, |ui| {
         if folder.tree.is_empty() {
             let words = if folder.scan.is_some() { "Looking for files…" } else { "No Markdown or text files in this folder." };
             ui.label(RichText::new(words).color(p.soft));
