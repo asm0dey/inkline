@@ -132,7 +132,8 @@ impl Page {
         let mut back = vec![];
         let mut action = None;
         for (index, mark) in styled.marks.iter().enumerate() {
-            let id = self.id.with(index);
+            // Not `self.id.with(index)`: egui names the text box's hover hints that way, on another layer.
+            let id = self.id.with(("mark", index));
             if let Some(found) = canvas.draw(ui, id, mark, &pictures, &mut back, self.copied) { action = Some(found) }
         }
         ui.painter().set(background, Shape::Vec(back));
@@ -670,6 +671,33 @@ pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).ma
 mod tests {
     use super::{rows, shifted, sticky_path};
     use eframe::egui;
+
+    /// egui names a widget's hover hints after the widget, on their own layer; nothing on the page may share those names.
+    #[test]
+    fn a_link_hint_beside_a_task_box_does_not_crash() {
+        use crate::{settings::{Look, Settings}, theme::{Palette, install_fonts}};
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, None);
+        let (settings, palette) = (Settings::default(), Palette::pick(&Look::Light, false, &[]));
+        let mut page = super::Page::new("- [ ] a task\n\nSee [a link](https://example.com) here.\n".into(), egui::Id::unique("page"));
+        let (mut time, mut hinted) = (0.0, false);
+        // The pointer rests on each spot long enough for a hint to show, so it shows over the link somewhere.
+        for y in (0..120).step_by(8) {
+            for x in (0..400).step_by(16) {
+                for still in 0..3 {
+                    time += 1.0;
+                    let mut input = egui::RawInput { time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+                    if still == 0 { input.events.push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32))) }
+                    let mut output = ctx.run_ui(input, |ui| {
+                        page.show(ui, &super::Setup { settings: &settings, palette: &palette, size: 16.0, width: 500.0, height: 300.0, markdown: true, numbers: false, folder: None, found: &[] });
+                    });
+                    hinted |= output.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text().contains("click to open")));
+                    output.textures_delta.clear();
+                }
+            }
+        }
+        assert!(hinted, "the pointer never rested on the link");
+    }
 
     #[test]
     fn sticky_headings_keep_the_ones_above_the_view() {
