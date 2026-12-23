@@ -78,7 +78,41 @@ enum Ask { Unsaved(u64, Then), Changed(u64, Then) }
 
 enum Reply { Open(Vec<PathBuf>), Themes(Vec<PathBuf>), Folder(PathBuf), SaveAs(u64, PathBuf, Then) }
 
-struct Folder { path: PathBuf, files: Vec<PathBuf> }
+struct Folder { path: PathBuf, tree: Tree, scan: Option<Receiver<Tree>> }
+
+/// A folder's text files grouped by subfolder, built once per look at the disk instead of on every frame.
+#[derive(Default)]
+struct Tree { folders: Vec<(PathBuf, Tree)>, files: Vec<PathBuf> }
+
+impl Tree {
+    fn of(dir: &Path, files: Vec<PathBuf>) -> Self {
+        // Sorted ignoring capitals, but `a` and `A` stay two folders where the disk allows both.
+        let mut folders: std::collections::BTreeMap<(String, String), (PathBuf, Vec<PathBuf>)> = Default::default();
+        let mut own = vec![];
+        for file in files {
+            let mut parts = file.strip_prefix(dir).unwrap_or(&file).components();
+            let first = match (parts.next(), parts.next()) { (Some(first), Some(_)) => Some(first.as_os_str().to_string_lossy().into_owned()), _ => None };
+            match first {
+                Some(name) => folders.entry((name.to_lowercase(), name.clone())).or_insert_with(|| (dir.join(&name), vec![])).1.push(file),
+                None => own.push(file),
+            }
+        }
+        Self { folders: folders.into_values().map(|(sub, inside)| { let tree = Self::of(&sub, inside); (sub, tree) }).collect(), files: own }
+    }
+
+    fn is_empty(&self) -> bool { self.folders.is_empty() && self.files.is_empty() }
+}
+
+/// Lists a folder on another thread: a big project takes seconds, and the window must not stop for them.
+fn scan(ctx: &Context, path: &Path) -> Receiver<Tree> {
+    let (sender, receiver) = channel();
+    let (ctx, path) = (ctx.clone(), path.to_path_buf());
+    std::thread::spawn(move || {
+        let tree = Tree::of(&path, files::list(&path).unwrap_or_default());
+        if sender.send(tree).is_ok() { ctx.request_repaint() }
+    });
+    receiver
+}
 
 #[derive(Default)]
 struct Search { text: String, with: String, at: usize, focus: bool }
@@ -145,7 +179,7 @@ impl App {
         let files = match &last { Some(last) => last.folder.iter().chain(&last.files).filter(|p| p.exists()).cloned().collect(), None => files };
         for path in files {
             let path = std::path::absolute(&path).unwrap_or(path);
-            if path.is_dir() { app.open_folder(path) } else { app.open(&cc.egui_ctx, &path) }
+            if path.is_dir() { app.open_folder(&cc.egui_ctx, path) } else { app.open(&cc.egui_ctx, &path) }
         }
         if let Some(index) = last.and_then(|l| l.active).and_then(|a| app.docs.iter().position(|d| d.path.as_ref() == Some(&a))) { app.go(index) }
         app
@@ -180,19 +214,30 @@ impl App {
         }
     }
 
-    fn open_folder(&mut self, path: PathBuf) {
-        self.folder = Some(Folder { files: files::list(&path).unwrap_or_default(), path });
+    fn open_folder(&mut self, ctx: &Context, path: PathBuf) {
+        self.folder = Some(Folder { scan: Some(scan(ctx, &path)), tree: Tree::default(), path });
         self.files_open = true;
     }
 
     /// Takes in what other programs did: new files in the folder, new themes, and new versions of files without changes here.
-    fn refresh(&mut self) {
+    fn refresh(&mut self, ctx: &Context) {
         if let Some(folder) = themes_folder() { self.themes = theme::list(&folder) }
-        if let Some(folder) = &mut self.folder { folder.files = files::list(&folder.path).unwrap_or_default() }
+        if let Some(folder) = &mut self.folder && folder.scan.is_none() { folder.scan = Some(scan(ctx, &folder.path)) }
         for doc in &mut self.docs {
             let Some(path) = &doc.path else { continue };
             let now = files::modified(path);
             if now.is_some() && now != doc.modified && !doc.dirty() { reload(doc); }
+        }
+    }
+
+    /// Takes the folder's list once its thread has made it.
+    fn take_scan(&mut self) {
+        let Some(folder) = &mut self.folder else { return };
+        let Some(scan) = &folder.scan else { return };
+        match scan.try_recv() {
+            Ok(tree) => { folder.tree = tree; folder.scan = None }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => folder.scan = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 
@@ -263,7 +308,7 @@ impl App {
         doc.kind = Kind::of(&name);
         doc.name = name.clone();
         doc.path = Some(path);
-        self.refresh();
+        self.refresh(ctx);
         self.say(ctx, format!("Saved {name}"));
         self.after(ctx, frame, id, then);
     }
@@ -287,7 +332,7 @@ impl App {
     fn add_theme(&mut self, ctx: &Context, path: &Path) {
         let added = themes_folder().ok_or_else(|| "This computer has no place to keep themes.".to_string()).and_then(|folder| theme::add(&folder, path));
         match added {
-            Ok(name) => { self.refresh(); self.say(ctx, format!("Added {name}")); self.settings.look = Look::Own(name) }
+            Ok(name) => { self.refresh(ctx); self.say(ctx, format!("Added {name}")); self.settings.look = Look::Own(name) }
             Err(why) => self.say(ctx, why),
         }
     }
@@ -441,8 +486,11 @@ impl App {
             ui.label(RichText::new(folder.path.file_name().unwrap_or(folder.path.as_os_str()).to_string_lossy()).strong());
             let here = self.docs[self.active].path.as_deref();
             ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
-                if folder.files.is_empty() { ui.label(RichText::new("No Markdown or text files in this folder.").color(p.soft)); }
-                tree(ui, &folder.path, &folder.files, here, p, &mut open);
+                if folder.tree.is_empty() {
+                    let words = if folder.scan.is_some() { "Looking for files…" } else { "No Markdown or text files in this folder." };
+                    ui.label(RichText::new(words).color(p.soft));
+                }
+                tree(ui, &folder.tree, here, p, &mut open);
             });
         } else { ui.label(RichText::new("Open a folder to keep its notes here and link between them.").color(p.soft)); }
         ui.add_space(4.0);
@@ -547,7 +595,7 @@ impl App {
                 Ok(()) => { if self.settings.look == Look::Own(theme.name.clone()) { self.settings.look = Look::System } self.say(ctx, format!("Removed {}", theme.name)) }
                 Err(error) => self.say(ctx, format!("{} couldn't be removed: {}", theme.name, reason(&error))),
             }
-            self.refresh();
+            self.refresh(ctx);
         }
     }
 
@@ -557,7 +605,7 @@ impl App {
             match reply {
                 Reply::Open(paths) => for path in paths { self.open(ctx, &path) },
                 Reply::Themes(paths) => for path in paths { self.add_theme(ctx, &path) },
-                Reply::Folder(path) => self.open_folder(path),
+                Reply::Folder(path) => self.open_folder(ctx, path),
                 Reply::SaveAs(id, path, then) => self.write(ctx, frame, id, path, then),
             }
         }
@@ -630,10 +678,11 @@ impl eframe::App for App {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
             i.viewport().close_requested(),
         ));
-        if focused { self.refresh() }
+        if focused { self.refresh(&ctx) }
+        self.take_scan();
         if left { self.autosave(&ctx, frame) }
         self.watch(&ctx);
-        for path in dropped { if path.is_dir() { self.open_folder(path) } else { self.open(&ctx, &path) } }
+        for path in dropped { if path.is_dir() { self.open_folder(&ctx, path) } else { self.open(&ctx, &path) } }
         if closing && !self.quitting && self.docs.iter().any(Doc::dirty) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if self.ask.is_none() { self.palette = None; self.settings_open = false; self.given_up.clear(); self.after(&ctx, frame, 0, Then::Quit) }
@@ -895,25 +944,13 @@ impl App {
 }
 
 /// The files under `dir` as folders that open and close, folders first, as VS Code shows them.
-fn tree(ui: &mut Ui, dir: &Path, files: &[PathBuf], here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>) {
-    let mut folders: std::collections::BTreeMap<String, (PathBuf, Vec<PathBuf>)> = Default::default();
-    let mut own = vec![];
-    for file in files {
-        let mut parts = file.strip_prefix(dir).unwrap_or(file).components();
-        match (parts.next(), parts.next()) {
-            (Some(first), Some(_)) => {
-                let name = first.as_os_str().to_string_lossy();
-                folders.entry(name.to_lowercase()).or_insert_with(|| (dir.join(&*name), vec![])).1.push(file.clone());
-            }
-            _ => own.push(file),
-        }
-    }
-    for (sub, inside) in folders.values() {
+fn tree(ui: &mut Ui, node: &Tree, here: Option<&Path>, p: &Palette, open: &mut Option<PathBuf>) {
+    for (sub, inside) in &node.folders {
         egui::CollapsingHeader::new(sub.file_name().unwrap_or_default().to_string_lossy()).id_salt(sub)
             .default_open(here.is_some_and(|h| h.starts_with(sub)))
-            .show(ui, |ui| tree(ui, sub, inside, here, p, open));
+            .show(ui, |ui| tree(ui, inside, here, p, open));
     }
-    for file in own {
+    for file in &node.files {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let row = ui.add(Button::selectable(here == Some(file.as_path()), RichText::new(&*name).color(p.ink)).truncate().min_size(vec2(ui.available_width(), 0.0)));
         if row.on_hover_text(&*name).clicked() { *open = Some(file.clone()) }
@@ -993,4 +1030,22 @@ fn main() -> eframe::Result {
         #[cfg(windows)] { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom) }
     }
     eframe::run_native(APP, eframe::NativeOptions { viewport, run_and_return: false, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc, files, check)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use super::Tree;
+
+    #[test]
+    fn a_tree_groups_files_by_folder() {
+        let files = ["/n/z.md", "/n/b/x.md", "/n/b/c/y.md", "/n/B/w.md", "/n/a/v.md"].map(PathBuf::from).to_vec();
+        let tree = Tree::of(&PathBuf::from("/n"), files);
+        assert_eq!(tree.files, [PathBuf::from("/n/z.md")]);
+        let names: Vec<_> = tree.folders.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(names, ["/n/a", "/n/B", "/n/b"].map(PathBuf::from));
+        let b = &tree.folders[2].1;
+        assert_eq!(b.files, [PathBuf::from("/n/b/x.md")]);
+        assert_eq!(b.folders[0].1.files, [PathBuf::from("/n/b/c/y.md")]);
+    }
 }
