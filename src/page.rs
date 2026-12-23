@@ -136,6 +136,7 @@ impl Page {
             if let Some(found) = canvas.draw(ui, id, mark, &pictures, &mut back, self.copied) { action = Some(found) }
         }
         ui.painter().set(background, Shape::Vec(back));
+        if setup.settings.sticky_headings && setup.markdown && let Some(go) = canvas.sticky(ui, self.id.with("sticky"), &elements) { action = Some(go) }
 
         let command = ui.input(|i| i.modifiers.command);
         let mut link = None;
@@ -283,6 +284,34 @@ impl Canvas<'_> {
         let x = pointer.x - self.at.x - placed.pos.x;
         let column = placed.glyphs.iter().position(|g| x >= g.pos.x && x < g.max_x())?;
         Some(self.rows[row].start + self.text[self.rows[row].start..].chars().take(column).map(char::len_utf8).sum::<usize>())
+    }
+
+    /// A bar over the top of the view with the headings scrolled past, each one a way back to it.
+    fn sticky(&self, ui: &Ui, id: Id, elements: &[Element]) -> Option<Action> {
+        let heads: Vec<(u8, f32, &Span)> = elements.iter().filter_map(|e| match &e.kind {
+            Kind::Heading { level, text } => Some((*level, self.top(self.row(e.span.start)), text)),
+            _ => None,
+        }).collect();
+        let path = sticky_path(&heads.iter().map(|(level, y, _)| (*level, *y)).collect::<Vec<_>>(), self.clip.top() + 1.0);
+        if path.is_empty() { return None }
+        let (p, size) = (self.setup.palette, self.setup.size);
+        let bar = Rect::from_x_y_ranges(self.clip.x_range(), self.clip.top()..=self.clip.top() + (size * LINE).round() + 8.0);
+        // Clicks on the bar must not reach the text under it.
+        ui.interact(bar, id, Sense::click());
+        let painter = ui.painter_at(bar);
+        painter.rect_filled(bar, 0.0, p.page);
+        painter.hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.line));
+        let (font, mut x, mut go) = (FontId::new(size, writing(true, false)), self.at.x, None);
+        for (k, &index) in path.iter().enumerate() {
+            if k > 0 { x += painter.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, " › ", font.clone(), p.soft).width() }
+            let (_, _, title) = heads[index];
+            let galley = ui.fonts_mut(|f| f.layout_no_wrap(self.text[title.clone()].trim().to_string(), font.clone(), p.heading));
+            let place = Rect::from_min_size(pos2(x, bar.center().y - galley.size().y / 2.0), galley.size());
+            if ui.interact(place, id.with(index), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() { go = Some(Action::Go(title.start)) }
+            painter.galley(place.min, galley, p.heading);
+            x = place.right();
+        }
+        go
     }
 
     fn numbers(&self, ui: &Ui, cursor: usize) {
@@ -608,6 +637,16 @@ fn svg_by_content(ctx: &egui::Context, uri: &str) -> Picture {
     }
 }
 
+/// Which headings a sticky bar shows: of those above `top`, the last one and each heading it sits under.
+fn sticky_path(heads: &[(u8, f32)], top: f32) -> Vec<usize> {
+    let mut path: Vec<usize> = vec![];
+    for (index, (level, _)) in heads.iter().enumerate().take_while(|(_, (_, y))| *y < top) {
+        while path.last().is_some_and(|&i| heads[i].0 >= *level) { path.pop(); }
+        path.push(index);
+    }
+    path
+}
+
 fn byte_at(text: &str, index: usize) -> usize { text.char_indices().nth(index).map_or(text.len(), |(i, _)| i) }
 
 fn floor(text: &str, mut at: usize) -> usize {
@@ -629,8 +668,18 @@ pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).ma
 
 #[cfg(test)]
 mod tests {
-    use super::{rows, shifted};
+    use super::{rows, shifted, sticky_path};
     use eframe::egui;
+
+    #[test]
+    fn sticky_headings_keep_the_ones_above_the_view() {
+        // # A (0), ## B (100), ### C (200), ## D (300), # E (900)
+        let heads = [(1, 0.0), (2, 100.0), (3, 200.0), (2, 300.0), (1, 900.0)];
+        assert_eq!(sticky_path(&heads, 0.0), Vec::<usize>::new());
+        assert_eq!(sticky_path(&heads, 250.0), [0, 1, 2]);
+        assert_eq!(sticky_path(&heads, 350.0), [0, 3]);
+        assert_eq!(sticky_path(&heads, 950.0), [4]);
+    }
 
     #[test]
     fn positions_follow_edits() {

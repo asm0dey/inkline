@@ -18,6 +18,7 @@ changes when you change it.
 **Write**
 - Headings, bold, italic, strikethrough, links, lists, quotes, code and dividing lines, shown in place.
 - **Task boxes** you can click.
+- **Sticky headings**, if you switch them on in Settings: the headings of the part you are reading stay at the top while you scroll.
 - **Callouts** (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) that fold.
   `[!NOTE]-` starts folded.
 - **Code** in its own colours, with a Copy button. `` `ts:const a = 1` `` colours code inside a sentence.

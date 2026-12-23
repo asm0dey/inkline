@@ -20,6 +20,8 @@ pub struct Settings {
     pub enabled: bool,
     pub ghost_opacity: f32,
     pub headings: bool,
+    /// The headings of the part being read stay above the page while it scrolls.
+    pub sticky_headings: bool,
     pub emphasis: bool,
     pub links: bool,
     pub tasks: bool,
@@ -42,7 +44,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             look: Look::System, font_size: 16.0, font: None, enabled: true, ghost_opacity: 0.3,
-            headings: true, emphasis: true, links: true, tasks: true, lists: true, quotes: true, italic_quotes: true,
+            headings: true, sticky_headings: false, emphasis: true, links: true, tasks: true, lists: true, quotes: true, italic_quotes: true,
             callouts: true, inline_code: true, code_blocks: true, copy_button: true, rules: true, metadata: true,
             tables: true, images: true, diagrams: true,
             diagram_style: DiagramStyle::Auto,
@@ -52,8 +54,9 @@ impl Default for Settings {
 
 type Switch = (fn(&mut Settings) -> &mut bool, &'static str, &'static str);
 
-pub const FORMATTED: [Switch; 13] = [
+pub const FORMATTED: [Switch; 14] = [
     (|s| &mut s.headings, "Headings", ""),
+    (|s| &mut s.sticky_headings, "Sticky headings", "The headings of the part you are reading stay at the top while you scroll. Click one to go to it."),
     (|s| &mut s.emphasis, "Bold, italic and strikethrough", ""),
     (|s| &mut s.links, "Links and note links", ""),
     (|s| &mut s.tasks, "Task boxes", ""),
