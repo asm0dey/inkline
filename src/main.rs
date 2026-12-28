@@ -1173,6 +1173,9 @@ fn main() -> eframe::Result {
         }
     }
     let check = (check.screenshot.is_some() || check.self_test.is_some()).then_some(check);
+    // Checked before detaching, while the terminal still shows the message.
+    let missing: Vec<_> = files.iter().filter_map(|f| fs::metadata(f).err().map(|e| format!("inkline: {}: {e}", f.display()))).collect();
+    if !missing.is_empty() { eprintln!("{}", missing.join("\n")); std::process::exit(1) }
     #[cfg(unix)]
     if check.is_none() { detach() }
     let mut viewport = egui::ViewportBuilder::default().with_app_id("inkline").with_inner_size([1180.0, 800.0]).with_min_inner_size([520.0, 360.0]).with_drag_and_drop(true);
