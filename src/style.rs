@@ -272,8 +272,9 @@ pub fn style(text: &str, elements: &[Element], view: &View) -> Styled {
     for span in view.found { out.ops.push((span.clone(), Op::Tint(view.palette.found))) }
     if !view.settings.enabled { return out }
 
-    let tables = elements.iter().filter(|e| matches!(e.kind, Kind::Table { .. })).map(|e| &e.span).collect();
-    let mut styler = Styler { text, view: *view, letter: view.size * LETTER, base: (view.size * LINE).round(), tables, out, quote_end: 0, quoted: Default::default() };
+    let tables: Vec<_> = elements.iter().filter(|e| matches!(e.kind, Kind::Table { .. })).map(|e| &e.span).collect();
+    let lined_up = vec![None; tables.len()];
+    let mut styler = Styler { text, view: *view, letter: view.size * LETTER, base: (view.size * LINE).round(), tables, lined_up, out, quote_end: 0, quoted: Default::default() };
     for element in elements {
         let span = &element.span;
         match &element.kind {
@@ -302,6 +303,8 @@ struct Styler<'a> {
     letter: f32,
     base: f32,
     tables: Vec<&'a Span>,
+    /// For each table lined up as text, the width of one of its letters and the side each column leans to.
+    lined_up: Vec<Option<(f32, Vec<Alignment>)>>,
     out: Styled,
     quote_end: usize,
     /// Room taken by quote bars, for every line of a quote. Inner quotes come later and win.
@@ -309,20 +312,43 @@ struct Styler<'a> {
 }
 
 impl Styler<'_> {
-    fn in_table(&self, at: usize) -> bool {
-        self.tables[..self.tables.partition_point(|t| t.start <= at)].last().is_some_and(|t| at < t.end)
+    fn in_table(&self, at: usize) -> bool { self.table_at(at).is_some() }
+
+    fn table_at(&self, at: usize) -> Option<usize> {
+        let index = self.tables.partition_point(|t| t.start <= at).checked_sub(1)?;
+        (at < self.tables[index].end).then_some(index)
     }
 
-    /// Hidden text inside tables keeps its width so columns stay put.
+    /// Hidden text inside tables keeps its width so columns stay put: at the end of its cell when the table
+    /// is lined up as text, so the cell's words still start where the column does; else where it was.
     fn syntax(&mut self, span: Span, seen: Seen) {
         if span.start >= span.end { return }
         let op = match seen {
             Seen::Raw => return,
             Seen::Ghost => Op::Fade(self.view.settings.ghost_opacity),
-            Seen::Rendered if self.in_table(span.start) => Op::Blank,
-            Seen::Rendered => Op::Hide,
+            Seen::Rendered => match self.table_at(span.start) {
+                None => Op::Hide,
+                Some(table) if self.lined_up[table].is_some() => { self.hidden_in_cell(&span, table); Op::Hide }
+                Some(_) => Op::Blank,
+            },
         };
         self.out.ops.push((span, op));
+    }
+
+    /// Gives the room of symbols hidden in a table cell to the cell's ends, on the side its column leans away from.
+    fn hidden_in_cell(&mut self, span: &Span, table: usize) {
+        let Some((wide, align)) = &self.lined_up[table] else { return };
+        let (text, line) = (self.text, line_at(self.text, span.start));
+        let signs = pipes(text, &line);
+        let edge = signs.iter().rev().find(|&&p| p < span.start).map_or(line.start, |p| p + 1);
+        let start = edge + text[edge..span.start].len() - text[edge..span.start].trim_start().len();
+        let end = signs.iter().copied().find(|&p| p >= span.end).unwrap_or(line.end);
+        // A `|` opening the line stands before the first column.
+        let opened = text[line.clone()].trim_start().starts_with('|');
+        let column = signs.iter().filter(|&&p| p < span.start).count() - usize::from(opened);
+        let before = match align.get(column) { Some(Alignment::Right) => 1.0, Some(Alignment::Center) => 0.5, _ => 0.0 };
+        let room = (self.view.letters)(&text[span.clone()]) * wide;
+        self.out.leads.extend([(start, room * before), (end, room * (1.0 - before))].into_iter().filter(|(_, n)| *n > 0.01));
     }
 
     /// An element whose symbols stand on both sides of its text.
@@ -557,6 +583,7 @@ impl Styler<'_> {
         let pictures = s.images && rows.iter().any(|r| r.cells.iter().any(|c| text[c.clone()].contains("![")));
         if (widest * scale > view.width || pictures) && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows); return }
         let wrapped = widest * scale > view.width;
+        if let Some(table) = self.table_at(span.start) && !wrapped { self.lined_up[table] = Some((wide, align.to_vec())) }
         if wrapped && let Some(head) = rows.first() { self.wrap_columns(&lines, &mut gaps, head, rows, wide) }
         self.out.leads.extend(gaps.into_iter().map(|(at, n)| (at, n * wide)));
         let editing = visibility(text, view.cursor, span, None) != Seen::Rendered;
@@ -654,7 +681,9 @@ struct Look {
 /// Turns the decisions into something that can be laid out on the page.
 pub fn job(text: &str, styled: &Styled, view: &View) -> LayoutJob {
     let ops: Vec<&(Span, Op)> = styled.ops.iter().filter(|(span, _)| span.start < span.end).collect();
-    let leads: std::collections::BTreeMap<usize, f32> = styled.leads.iter().copied().collect();
+    // Room given at one spot adds up: a table cell's padding and the symbols hidden inside it.
+    let mut leads = std::collections::BTreeMap::<usize, f32>::new();
+    for (at, room) in &styled.leads { *leads.entry(*at).or_default() += room }
     // An item inside an item on the same line (`- - a`) appears twice; the inner one wins.
     let hangs: std::collections::BTreeMap<usize, f32> = styled.hangs.iter().copied().collect();
 

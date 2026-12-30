@@ -141,6 +141,26 @@ fn unpadded_tables_line_up() {
 }
 
 #[test]
+fn formatted_cells_start_where_their_column_does() {
+    let on = Settings { tables: true, ..Default::default() };
+    let text = "| Tab | Value | R |\n|---|---|---:|\n| a | the host of `X` | 12345 |\n| b | `http`, `r` | **ab** |\n| c | **off** | `cd` |\n\n";
+    with(text, text.len(), &on, &BTreeSet::new(), |styled, view| {
+        let job = job(text, styled, view);
+        let hidden = |i: usize| styled.ops.iter().any(|(span, op)| span.contains(&i) && *op == Op::Hide);
+        // Where a letter lands: hidden letters take no room, and sections can add room in front.
+        let x = |at: usize| {
+            let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            let room: f32 = job.sections.iter().filter(|s| (line..at + 1).contains(&s.byte_range.start.0)).map(|s| s.leading_space).sum();
+            room + (line..at).filter(|&i| text.is_char_boundary(i) && !hidden(i)).count() as f32 * 16.0 * inkline::style::LETTER
+        };
+        let at = |piece: &str| text.find(piece).unwrap();
+        for (a, b) in [(at("Value"), at("the host")), (at("Value"), at("http")), (at("Value"), at("off"))] { assert!((x(a) - x(b)).abs() < 0.1, "{a} {b}") }
+        // A column leaning right ends its words at one spot.
+        for b in [at("ab**") + 2, at("cd`") + 2] { assert!((x(at("12345") + 5) - x(b)).abs() < 0.1, "{b}") }
+    });
+}
+
+#[test]
 fn simple_html_hides_its_tags() {
     for (text, want) in [
         ("<h1 align=\"center\">Kinglet</h1>\n\nend", "Kinglet\n\nend"),
