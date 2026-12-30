@@ -76,6 +76,23 @@ impl Page {
         self.jump = Some(self.cursor..self.cursor);
     }
 
+    /// Every heading: its level, where it starts, and its words.
+    pub fn headings(&mut self) -> Vec<(u8, usize, String)> {
+        let mut heads = self.elements().iter().filter_map(|e| match &e.kind {
+            Kind::Heading { level, text } => Some((*level, e.span.start, self.text[text.clone()].trim().to_string())).filter(|h| !h.2.is_empty()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        // HTML headings come from another pass over the text.
+        heads.sort_by_key(|h| h.1);
+        heads
+    }
+
+    /// Puts the cursor at `at` and scrolls it near the top of the view.
+    pub fn reveal(&mut self, at: usize) {
+        self.select(at..at);
+        self.kept = Some(40.0);
+    }
+
     /// Selects `span` and scrolls to it, opening a folded callout that hides it.
     pub fn select(&mut self, span: Span) {
         for element in self.elements().iter() {
@@ -762,6 +779,14 @@ mod tests {
         assert_eq!(sticky_fit(&[100.0, 100.0, 50.0], 10.0, 10.0, 60.0), 2);
         assert_eq!(sticky_fit(&[100.0, 100.0, 50.0], 10.0, 10.0, 5.0), 2);
         assert_eq!(sticky_fit(&[500.0], 10.0, 10.0, 100.0), 0);
+    }
+
+    #[test]
+    fn contents_list_headings_in_order() {
+        let text = "<h1>Top</h1>\n\n## One\n\ntext\n\n### Two\n\n#\n";
+        let heads = super::Page::new(text.into(), egui::Id::unique("contents test")).headings();
+        let at = |piece: &str| text.find(piece).unwrap();
+        assert_eq!(heads, [(1, 0, "Top".into()), (2, at("## One"), "One".into()), (3, at("### Two"), "Two".into())]);
     }
 
     #[test]

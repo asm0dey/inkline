@@ -39,13 +39,13 @@ impl Doc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Command { New, Open, GoTo, OpenFolder, Save, SaveAs, Close, Rendering, Task, Tables, Sentences, Present, Find, FoldAll, UnfoldAll, Files, Larger, Smaller, Settings, Palette }
+enum Command { New, Open, GoTo, OpenFolder, Save, SaveAs, Close, Rendering, Task, Tables, Sentences, Present, Find, FoldAll, UnfoldAll, Files, Contents, Larger, Smaller, Settings, Palette }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 const BOTH: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 const fn key(modifiers: Modifiers, key: Key) -> Option<KeyboardShortcut> { Some(KeyboardShortcut::new(modifiers, key)) }
 
-const COMMANDS: [(Command, &str, Option<KeyboardShortcut>); 20] = [
+const COMMANDS: [(Command, &str, Option<KeyboardShortcut>); 21] = [
     (Command::New, "New document", key(CTRL, Key::N)),
     (Command::Open, "Open a file", key(CTRL, Key::O)),
     (Command::GoTo, "Go to a file", key(CTRL, Key::P)),
@@ -62,6 +62,7 @@ const COMMANDS: [(Command, &str, Option<KeyboardShortcut>); 20] = [
     (Command::FoldAll, "Fold every callout", None),
     (Command::UnfoldAll, "Unfold every callout", None),
     (Command::Files, "Show or hide files", key(CTRL, Key::Backslash)),
+    (Command::Contents, "Show or hide contents", key(BOTH, Key::T)),
     (Command::Larger, "Larger text", key(CTRL, Key::Equals)),
     (Command::Smaller, "Smaller text", key(CTRL, Key::Minus)),
     (Command::Settings, "Settings", key(CTRL, Key::Comma)),
@@ -137,6 +138,7 @@ struct App {
     made: u64,
     folder: Option<Folder>,
     files_open: bool,
+    contents_open: bool,
     presenting: bool,
     ask: Option<Ask>,
     /// Documents whose changes the person chose to lose while quitting.
@@ -179,7 +181,7 @@ impl App {
         install_fonts(&cc.egui_ctx, settings.font.as_deref());
         let font = Some(settings.font.clone());
         let mut app = Self {
-            settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, folder: None, files_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
+            settings, themes: themes_folder().map(|f| theme::list(&f)).unwrap_or_default(), removing: None, docs: vec![], active: 0, made: 0, folder: None, files_open: false, contents_open: false, presenting: false, ask: None, given_up: BTreeSet::new(), quitting: false,
             palette: None, goto: None, settings_open: false, search: None, toast: None, replies: channel(), painted: None, title: String::new(), focus: true, watched: 0.0, font, check: None,
         };
         app.add("Welcome.md", None, include_str!("../assets/welcome.md").into(), Encoding::default());
@@ -422,6 +424,7 @@ impl App {
             Command::Find => { let old = self.search.take().unwrap_or_default(); self.search = Some(Search { focus: true, ..old }) }
             Command::FoldAll | Command::UnfoldAll => doc.page.fold_all(command == Command::FoldAll),
             Command::Files => self.files_open = !self.files_open,
+            Command::Contents => self.contents_open = !self.contents_open,
             Command::Larger | Command::Smaller => {
                 let by = if command == Command::Larger { 1.0 } else { -1.0 };
                 self.settings.font_size = (self.settings.font_size + by).clamp(*SIZES.start(), *SIZES.end());
@@ -461,6 +464,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() { chosen = Some(Command::Settings) }
                 if ui.button("Commands").on_hover_text(hint(ui.ctx(), Command::Palette)).clicked() { chosen = Some(Command::Palette) }
+                if ui.selectable_label(self.contents_open, "Contents").on_hover_text(hint(ui.ctx(), Command::Contents)).clicked() { chosen = Some(Command::Contents) }
             });
         });
         if let Some(index) = open.or(close) { self.go(index) }
@@ -658,7 +662,7 @@ impl App {
     /// The document itself, in a column down the middle. Gives the link that was clicked, if any.
     fn document(&mut self, ui: &mut Ui, ctx: &Context, p: &Palette) -> Option<Link> {
         let mut link = None;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| {
+        let shown = egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| {
             let size = if self.presenting { self.settings.font_size.max(26.0) } else { self.settings.font_size };
             let doc = &mut self.docs[self.active];
             let found = self.search.as_ref().map(|s| matches(&doc.page.text, &s.text)).unwrap_or_default();
@@ -684,7 +688,30 @@ impl App {
                 ui.add_space(60.0);
             });
         });
+        if self.contents_open && !self.presenting { self.contents(ctx, shown.response.rect, p) }
         link
+    }
+
+    /// The document's headings, floating over its top right corner; a click goes to one.
+    fn contents(&mut self, ctx: &Context, over: egui::Rect, p: &Palette) {
+        let doc = &mut self.docs[self.active];
+        let heads = if doc.kind == Kind::Markdown { doc.page.headings() } else { vec![] };
+        let here = heads.iter().rposition(|(_, at, _)| *at <= doc.page.cursor);
+        let mut go = None;
+        let corner = egui::pos2(over.right() - 300.0, over.top() + 10.0);
+        egui::Area::new(Id::unique("contents")).order(egui::Order::Foreground).fixed_pos(corner).show(ctx, |ui| egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(260.0);
+            ui.label(RichText::new("Contents").small().color(p.soft));
+            if heads.is_empty() { ui.label(RichText::new("No headings yet.").color(p.soft)); return }
+            ScrollArea::vertical().max_height((over.height() - 80.0).max(100.0)).show(ui, |ui| for (index, (level, at, title)) in heads.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(f32::from(level - 1) * 12.0);
+                    let row = ui.add(Button::selectable(Some(index) == here, (title.as_str(), egui::Atom::grow())).truncate().min_size(vec2(ui.available_width(), 24.0)));
+                    if row.on_hover_text(title).clicked() { go = Some(*at) }
+                });
+            });
+        }));
+        if let Some(at) = go { doc.page.reveal(at); self.focus = true }
     }
 
     /// The short message at the bottom, until its time is up.
