@@ -81,12 +81,12 @@ fn files_survive() {
 
     let root = std::env::temp_dir().join(format!("inkline-test-{}", std::process::id()));
     std::fs::create_dir_all(root.join("Sub")).unwrap();
-    for name in ["About.md", "Sub/one.md", "two.md"] { std::fs::write(root.join(name), "").unwrap() }
+    for name in ["About.md", "Sub/one.md", "two.md"] { std::fs::write(root.join(name), name).unwrap() }
     let document = root.join("Sub/one.md");
-    // Mac and Windows accept any capitals, so compare the files themselves, as opening one does.
-    let found = |folder, target| find(&document, folder, target).map(|p| p.canonicalize().unwrap());
-    assert_eq!(found(None, "ONE.md"), Some(document.canonicalize().unwrap()));
-    assert_eq!(found(Some(root.as_path()), "about.md"), Some(root.join("About.md").canonicalize().unwrap()));
+    // Mac and Windows accept any capitals, so compare what the files hold, as opening one does.
+    let found = |folder, target| find(&document, folder, target).map(|p| std::fs::read_to_string(p).unwrap());
+    assert_eq!(found(None, "ONE.md"), Some("Sub/one.md".into()));
+    assert_eq!(found(Some(root.as_path()), "about.md"), Some("About.md".into()));
     assert_eq!(find(&document, None, "about.md"), None);
     std::fs::remove_dir_all(root).unwrap();
 }
