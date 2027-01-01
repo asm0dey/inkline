@@ -1,3 +1,4 @@
+pub mod asciidoc;
 pub mod code;
 pub mod diagrams;
 pub mod files;

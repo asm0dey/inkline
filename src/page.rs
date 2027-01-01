@@ -9,6 +9,7 @@ use crate::{
     diagrams::Drawing,
     files::percent_decode,
     format::toggle_task,
+    asciidoc,
     markdown::{CalloutKind, Element, Kind, Span, line_at, parse},
     settings::Settings,
     style::{BOLD, CODE, CellPicture, GRID_GAP, LETTER, LINK, LINE, Mark, Styled, View, callout_body, callout_name, job, style},
@@ -35,7 +36,7 @@ pub struct Link { pub url: String, pub note: bool }
 enum Picture { Loading, Missing, Ready(SizedTexture) }
 
 #[derive(PartialEq)]
-struct Key { text: String, cursor: Option<usize>, settings: Settings, palette: Palette, size: f32, width: f32, folds: BTreeSet<usize>, found: Vec<Span>, pictures: Vec<Option<[f32; 2]>>, markdown: bool }
+struct Key { text: String, cursor: Option<usize>, settings: Settings, palette: Palette, size: f32, width: f32, folds: BTreeSet<usize>, found: Vec<Span>, pictures: Vec<Option<[f32; 2]>>, markdown: bool, asciidoc: bool }
 
 pub struct Page {
     pub text: String,
@@ -49,6 +50,8 @@ pub struct Page {
     parsed: (String, Rc<Vec<Element>>),
     cache: Option<(Key, LayoutJob, Rc<Styled>)>,
     jump: Option<Span>,
+    /// Read as AsciiDoc rather than Markdown.
+    asciidoc: bool,
     /// While paging: how far below the top of the view the cursor stays.
     kept: Option<f32>,
     moved_at: f64,
@@ -60,12 +63,18 @@ struct Row { start: usize, line: Option<usize> }
 impl Page {
     pub fn new(text: String, id: Id) -> Self {
         let parsed = (text.clone(), Rc::new(parse(&text)));
-        Self { text, id, cursor: 0, folds: BTreeSet::new(), folded_once: false, settled: None, parsed, cache: None, jump: None, kept: None, moved_at: 0.0, copied: None }
+        Self { text, id, cursor: 0, folds: BTreeSet::new(), folded_once: false, settled: None, parsed, cache: None, jump: None, asciidoc: false, kept: None, moved_at: 0.0, copied: None }
     }
 
     pub fn elements(&mut self) -> Rc<Vec<Element>> {
-        if self.parsed.0 != self.text { self.parsed = (self.text.clone(), Rc::new(parse(&self.text))) }
+        if self.parsed.0 != self.text { self.parsed = (self.text.clone(), Rc::new(read(self.asciidoc, &self.text))) }
         self.parsed.1.clone()
+    }
+
+    /// Reads the text as AsciiDoc, or as Markdown.
+    pub fn set_asciidoc(&mut self, on: bool) {
+        self.asciidoc = on;
+        self.parsed = (self.text.clone(), Rc::new(read(on, &self.text)));
     }
 
     /// Replaces the text. Undo goes back to the version before it.
@@ -219,19 +228,19 @@ impl Page {
     /// The text box itself, laid out by the page's own styling, which is kept until something it depends on changes.
     fn edit(&mut self, ui: &mut Ui, setup: &Setup, pictures: &BTreeMap<String, Picture>, elements: &[Element], before: &str) -> TextEditOutput {
         let palette = setup.palette;
-        let (cursor, folds, cache) = (self.settled, &self.folds, &mut self.cache);
+        let (cursor, folds, cache, asciidoc) = (self.settled, &self.folds, &mut self.cache, self.asciidoc);
         let mut layouter = |ui: &Ui, buffer: &dyn TextBuffer, width: f32| {
             let text = buffer.as_str();
             let key = Key {
                 text: text.to_string(), cursor, settings: setup.settings.clone(), palette: *palette, size: setup.size, width, folds: folds.clone(), found: setup.found.to_vec(),
-                pictures: pictures.values().map(|p| match p { Picture::Ready(texture) => Some(texture.size.into()), _ => None }).collect(), markdown: setup.markdown,
+                pictures: pictures.values().map(|p| match p { Picture::Ready(texture) => Some(texture.size.into()), _ => None }).collect(), markdown: setup.markdown, asciidoc,
             };
             if cache.as_ref().is_none_or(|(old, ..)| *old != key) {
                 let size = |url: &str| match pictures.get(url) { Some(Picture::Ready(texture)) => Some(texture.size.into()), _ => None };
                 let font = FontId::new(setup.size, writing(false, false));
                 let letters = |piece: &str| ui.fonts_mut(|f| f.layout_no_wrap(piece.to_string(), font.clone(), Color32::WHITE).size().x) / (setup.size * LETTER);
                 let view = View { settings: setup.settings, palette, size: setup.size, width, cursor, folds, picture: &size, letters: &letters, found: setup.found };
-                let parsed = if !setup.markdown { vec![] } else if text == before { elements.to_vec() } else { parse(text) };
+                let parsed = if !setup.markdown { vec![] } else if text == before { elements.to_vec() } else { read(asciidoc, text) };
                 let styled = style(text, &parsed, &view);
                 let job = job(text, &styled, &view);
                 *cache = Some((key, job, Rc::new(styled)));
@@ -737,6 +746,8 @@ fn shifted(before: &str, after: &str, at: usize) -> usize {
 }
 
 /// The width a page of `size` text gets inside `room`.
+fn read(asciidoc: bool, text: &str) -> Vec<Element> { if asciidoc { asciidoc::parse(text) } else { parse(text) } }
+
 pub fn column(size: f32, room: f32) -> f32 { (size * LETTER * 90.0).min(room).max(200.0).floor() }
 
 #[cfg(test)]

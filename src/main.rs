@@ -33,7 +33,9 @@ struct Doc { id: u64, path: Option<PathBuf>, name: String, kind: Kind, page: Pag
 impl Doc {
     fn new(id: u64, name: &str, path: Option<PathBuf>, text: String, encoding: Encoding) -> Self {
         let modified = path.as_deref().and_then(files::modified);
-        Self { id, name: name.into(), kind: Kind::of(name), page: Page::new(text.clone(), Id::unique(("document", id))), saved: text, modified, encoding, path }
+        let (kind, mut page) = (Kind::of(name), Page::new(text.clone(), Id::unique(("document", id))));
+        page.set_asciidoc(kind == Kind::AsciiDoc);
+        Self { id, name: name.into(), kind, page, saved: text, modified, encoding, path }
     }
     fn dirty(&self) -> bool { self.page.text != self.saved }
 }
@@ -318,6 +320,7 @@ impl App {
         doc.saved = doc.page.text.clone();
         doc.modified = files::modified(&path);
         doc.kind = Kind::of(&name);
+        doc.page.set_asciidoc(doc.kind == Kind::AsciiDoc);
         doc.name = name.clone();
         doc.path = Some(path);
         self.refresh(ctx);
@@ -394,7 +397,7 @@ impl App {
                 self.say(ctx, if self.settings.enabled { "Live rendering is on" } else { "Live rendering is off" });
             }
             Command::Task => {
-                let edit = (doc.kind == Kind::Markdown).then(|| { let elements = doc.page.elements(); toggle_task(&doc.page.text, &elements, doc.page.cursor) }).flatten();
+                let edit = (doc.kind != Kind::Plain).then(|| { let elements = doc.page.elements(); toggle_task(&doc.page.text, &elements, doc.page.cursor) }).flatten();
                 match edit {
                     Some((span, with)) => doc.page.text.replace_range(span, &with),
                     None => self.say(ctx, "Put the cursor on a task first, such as “- [ ] Buy milk”."),
@@ -680,7 +683,7 @@ impl App {
                         ui.set_width(width);
                         let folder = doc.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
                         link = doc.page.show(ui, &Setup {
-                            settings: &self.settings, palette: p, size, width, height: (height - 100.0).max(100.0), markdown: doc.kind == Kind::Markdown,
+                            settings: &self.settings, palette: p, size, width, height: (height - 100.0).max(100.0), markdown: doc.kind != Kind::Plain,
                             numbers: !self.presenting, folder, found: &found,
                         });
                     });
@@ -695,7 +698,7 @@ impl App {
     /// The document's headings, floating over its top right corner; a click goes to one.
     fn contents(&mut self, ctx: &Context, over: egui::Rect, p: &Palette) {
         let doc = &mut self.docs[self.active];
-        let heads = if doc.kind == Kind::Markdown { doc.page.headings() } else { vec![] };
+        let heads = if doc.kind == Kind::Plain { vec![] } else { doc.page.headings() };
         let here = heads.iter().rposition(|(_, at, _)| *at <= doc.page.cursor);
         let mut go = None;
         let corner = egui::pos2(over.right() - 300.0, over.top() + 10.0);
