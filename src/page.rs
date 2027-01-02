@@ -551,7 +551,7 @@ impl Canvas<'_> {
 
     /// A table too wide for the page, or with pictures, drawn as a grid with rules between its rows. True when clicked.
     fn grid(&self, ui: &Ui, id: Id, band: Rect, mark: &Mark, loaded: &BTreeMap<String, Picture>) -> bool {
-        let Mark::Grid { cells, widths, sides, pictures, heights, .. } = mark else { return false };
+        let Mark::Grid { header, cells, widths, sides, pictures, heights, .. } = mark else { return false };
         let (p, size, painter) = (self.setup.palette, self.setup.size, ui.painter());
         let letter = size * LETTER;
         let line = (size * LINE).round();
@@ -566,7 +566,7 @@ impl Canvas<'_> {
                 let top = self.cell_pictures(ui, id.with((index, column)), pos2(starts[column], y), placed, loaded, &mut clicked);
                 for (k, pieces) in cell.iter().enumerate() {
                     let mut job = LayoutJob::default();
-                    for (words, look) in pieces { job.append(words, 0.0, cell_format(size, p, index == 0, *look)); }
+                    for (words, look) in pieces { job.append(words, 0.0, cell_format(size, p, *header && index == 0, *look)); }
                     let used = pieces.iter().map(|(w, _)| w.chars().count()).sum::<usize>().min(widths[column]);
                     let x = starts[column] + (widths[column] - used) as f32 * letter * sides.get(column).copied().unwrap_or(0.0);
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -574,7 +574,7 @@ impl Canvas<'_> {
                 }
             }
             y += heights.get(index).copied().unwrap_or(line);
-            let heavy = index == 0 || index + 1 == cells.len();
+            let heavy = *header && index == 0 || index + 1 == cells.len();
             painter.hline(left..=right, y, Stroke::new(if heavy { 2.0 } else { 1.0 }, if heavy { p.soft } else { p.line }));
         }
         let response = ui.interact(Rect::from_min_max(pos2(left, band.top()), pos2(right, y)), id, Sense::click()).on_hover_cursor(CursorIcon::Text);

@@ -112,6 +112,20 @@ fn asciidoc_admonitions_look_like_callouts() {
 }
 
 #[test]
+fn asciidoc_tables_have_a_header_only_when_they_say_so() {
+    let header = |text: &str| {
+        let (settings, folds, palette) = (Settings::default(), BTreeSet::new(), Palette::pick(&Look::Light, false, &[]));
+        let view = View { settings: &settings, palette: &palette, size: 16.0, width: 800.0, cursor: None, folds: &folds, picture: &|_| None, letters: &letters, found: &[] };
+        style(text, &inkline::asciidoc::parse(text), &view).marks.iter().find_map(|m| match m { Mark::Grid { header, .. } => Some(*header), _ => None }).expect("a grid")
+    };
+    assert!(!header("|===\n|a |b\n|c |d\n|==="));
+    assert!(header("|===\n|a |b\n\n|c |d\n|==="));
+    assert!(header("[options=\"header\"]\n|===\n|a |b\n|c |d\n|==="));
+    assert!(header("[%header]\n|===\n|a |b\n|c |d\n|==="));
+    assert!(!header("[%noheader]\n|===\n|a |b\n\n|c |d\n|==="));
+}
+
+#[test]
 fn folded_callouts_take_no_room() {
     let text = "> [!NOTE] T\n> one\n>\n> two\n\nafter\n";
     with(text, text.len(), &Settings::default(), &BTreeSet::from([0]), |styled, view| {

@@ -174,9 +174,8 @@ impl Reader<'_> {
             }).collect();
             if let (Some(first), Some(last)) = (cells.first(), cells.last()) { rows.push(Row { span: first.start..last.end.max(first.start), cells }) }
         }
-        // shortcut: the first row always looks like a header, as Markdown tables have one; tables without a header show it bold too.
         let span = divider.start..closing.map_or(self.text.len(), |c| c.end);
-        self.out.push(Element { span, kind: Kind::Table { align: vec![Alignment::None; table.columns().len().max(1)], divider, rows, asciidoc: true } });
+        self.out.push(Element { span, kind: Kind::Table { align: vec![Alignment::None; table.columns().len().max(1)], divider, rows, header: table.header_row().is_some(), asciidoc: true } });
     }
 
     fn inlines(&mut self, nodes: &[InlineNode]) {

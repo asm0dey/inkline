@@ -33,8 +33,8 @@ pub enum Kind {
     Rule,
     Fence { language: String, code: Span, closing: Option<Span> },
     Item { marker: Span, ordered: bool, task: Option<(Span, bool)> },
-    /// `asciidoc` tables have rows that may span lines: only a grid can show them.
-    Table { align: Vec<Alignment>, divider: Span, rows: Vec<Row>, asciidoc: bool },
+    /// `asciidoc` tables have rows that may span lines: only a grid can show them. With `header`, the first row is one.
+    Table { align: Vec<Alignment>, divider: Span, rows: Vec<Row>, header: bool, asciidoc: bool },
     Frontmatter,
     /// An HTML tag pair around `text`. `side` moves its lines: 0 is left, 0.5 the middle, 1 right.
     Html { text: Span, side: f32 },
@@ -318,7 +318,7 @@ fn table(text: &str, align: Vec<Alignment>, trimmed: &Span) -> Kind {
     let line = lines.get(1).cloned().unwrap_or(trimmed.clone());
     let body = text[line.clone()].trim_start_matches([' ', '\t', '>']);
     let divider = line.end - body.len()..line.end - body.len() + body.trim_end().len();
-    Kind::Table { align, divider, rows: vec![], asciidoc: false }
+    Kind::Table { align, divider, rows: vec![], header: true, asciidoc: false }
 }
 
 /// Inline code, past a language prefix such as `ts:`.
