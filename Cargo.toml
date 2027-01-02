@@ -7,6 +7,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
+# Pinned: before 1.0, patch releases may change what it finds.
+asciidoc-parser = "=0.37.2"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "system_fonts", "wayland", "x11"] }
 fontdb = "0.24.0"
 unicode-width = "0.2.3"

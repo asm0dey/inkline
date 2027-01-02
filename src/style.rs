@@ -53,7 +53,7 @@ pub enum Mark {
         align: Vec<(usize, f32)> },
     /// A table too wide for the page, or with pictures, drawn as a grid: each row's cells, each cell's wrapped lines,
     /// the pictures above each cell's text, and each row's height.
-    Grid { at: usize, cells: Vec<Vec<Vec<Line>>>, widths: Vec<usize>, sides: Vec<f32>, pictures: Vec<Vec<Vec<CellPicture>>>, heights: Vec<f32> },
+    Grid { at: usize, header: bool, cells: Vec<Vec<Vec<Line>>>, widths: Vec<usize>, sides: Vec<f32>, pictures: Vec<Vec<Vec<CellPicture>>>, heights: Vec<f32> },
 }
 
 /// A picture in a grid cell, placed from the cell's top left corner; `size` is `None` until it has loaded.
@@ -290,7 +290,7 @@ pub fn style(text: &str, elements: &[Element], view: &View) -> Styled {
             Kind::Quote { callout, depth } => styler.quote(element, callout, *depth),
             Kind::Rule => styler.rule(span),
             Kind::Fence { language, code, closing } => styler.fence(span, language, code, closing),
-            Kind::Table { align, divider, rows } => styler.table(span, align, divider, rows),
+            Kind::Table { align, divider, rows, header, asciidoc } => styler.table(span, align, divider, rows, *header, *asciidoc),
         }
     }
     styler.finish()
@@ -474,7 +474,8 @@ impl Styler<'_> {
         let (text, view, s, p) = (self.text, self.view, self.view.settings, self.view.palette);
         let span = &element.span;
         if !s.quotes { return }
-        self.quote_end = self.quote_end.max(span.end);
+        // AsciiDoc notes have no quote marks.
+        if text[span.start..].starts_with('>') { self.quote_end = self.quote_end.max(span.end) }
         let callout = callout.as_ref().filter(|_| s.callouts);
         let colour = callout.map_or(p.bar, |c| p.callout(c.kind));
         let indent = view.size * 1.2 * depth as f32;
@@ -505,8 +506,9 @@ impl Styler<'_> {
         let first = line_at(text, span.start);
         if visibility(text, view.cursor, &(span.start..span.start), None) == Seen::Rendered {
             if callout.title.is_empty() {
-                // `[!NOTE]` without a title of its own: the typed name becomes the title.
-                let name = callout.mark.start + 2..callout.mark.start + 2 + callout_name(callout.kind).len();
+                // `[!NOTE]` without a title of its own, or AsciiDoc's `[NOTE]` and `NOTE:`: the typed name becomes the title.
+                let start = callout.mark.start + text[callout.mark.clone()].find(char::is_alphabetic).unwrap_or(0);
+                let name = start..start + callout_name(callout.kind).len();
                 self.out.ops.extend([(callout.mark.start..name.start, Op::Hide), (name.end..callout.mark.end, Op::Hide), (name.clone(), Op::Bold), (name, Op::Colour(colour))]);
             } else { self.out.ops.push((callout.mark.clone(), Op::Hide)) }
             self.quoted.insert(first.start, indent + view.size * 1.5);
@@ -567,9 +569,13 @@ impl Styler<'_> {
         self.out.marks.push(Mark::Code { span: span.clone(), copy, problem });
     }
 
-    fn table(&mut self, span: &Span, align: &[Alignment], divider: &Span, rows: &[Row]) {
+    fn table(&mut self, span: &Span, align: &[Alignment], divider: &Span, rows: &[Row], header: bool, asciidoc: bool) {
         let (text, view, s) = (self.text, self.view, self.view.settings);
         if !s.tables { return }
+        if asciidoc {
+            if visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows, header, crate::asciidoc::plain) }
+            return;
+        }
         let lines = lines_in(text, span);
         // A table wider than the page gets smaller letters, because wrapped rows can't be read.
         let mut gaps = column_gaps(text, rows, divider, align, view.letters);
@@ -581,7 +587,7 @@ impl Styler<'_> {
         let wide = self.letter * scale;
         // Pictures can only show in a grid.
         let pictures = s.images && rows.iter().any(|r| r.cells.iter().any(|c| text[c.clone()].contains("![")));
-        if (widest * scale > view.width || pictures) && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows); return }
+        if (widest * scale > view.width || pictures) && visibility(text, view.cursor, span, None) == Seen::Rendered { self.grid(span, align, rows, header, plain); return }
         let wrapped = widest * scale > view.width;
         if let Some(table) = self.table_at(span.start) && !wrapped { self.lined_up[table] = Some((wide, align.to_vec())) }
         if wrapped && let Some(head) = rows.first() { self.wrap_columns(&lines, &mut gaps, head, rows, wide) }
@@ -601,7 +607,7 @@ impl Styler<'_> {
     }
 
     /// Too wide to line up as text, or holding pictures: hide it and draw a grid whose cells wrap inside their column.
-    fn grid(&mut self, span: &Span, align: &[Alignment], rows: &[Row]) {
+    fn grid(&mut self, span: &Span, align: &[Alignment], rows: &[Row], header: bool, plain: fn(&str) -> (Vec<(char, u8)>, Vec<(String, String)>)) {
         let (text, view, letter, base) = (self.text, self.view, self.letter, self.base);
         let cells: Vec<Vec<(Vec<(char, u8)>, Vec<(String, String)>)>> = rows.iter().map(|r| r.cells.iter().map(|c| plain(&text[c.clone()])).collect()).collect();
         let natural = |url: &str| (view.picture)(url).unwrap_or([letter * 14.0, base]);
@@ -621,7 +627,7 @@ impl Styler<'_> {
         self.out.ops.extend([(lines.clone(), Op::Hide), (lines, Op::Height(0.0)), (span.start..span.start + 1, Op::Height(height))]);
         let sides = align.iter().map(|a| match a { Alignment::Center => 0.5, Alignment::Right => 1.0, _ => 0.0 }).collect();
         let pictures = placed.into_iter().map(|r| r.into_iter().map(|(p, _)| p).collect()).collect();
-        self.out.marks.push(Mark::Grid { at: span.start, cells, widths, sides, pictures, heights });
+        self.out.marks.push(Mark::Grid { at: span.start, header, cells, widths, sides, pictures, heights });
     }
 
     /// Lays a cell's pictures out left to right inside `room`, each no wider than the column. Gives them and the height they take.

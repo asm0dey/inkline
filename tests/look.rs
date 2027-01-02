@@ -93,6 +93,39 @@ fn tables_hide_pipes_except_on_the_edited_row() {
 }
 
 #[test]
+fn asciidoc_admonitions_look_like_callouts() {
+    let shown = |text: &str| {
+        let (settings, folds, palette) = (Settings::default(), BTreeSet::new(), Palette::pick(&Look::Light, false, &[]));
+        let view = View { settings: &settings, palette: &palette, size: 16.0, width: 800.0, cursor: None, folds: &folds, picture: &|_| None, letters: &letters, found: &[] };
+        let styled = style(text, &inkline::asciidoc::parse(text), &view);
+        let job = job(text, &styled, &view);
+        assert_eq!(job.sections.last().map_or(0, |s| s.byte_range.end.0), text.len());
+        let hidden = |i: usize| styled.ops.iter().any(|(span, op)| span.contains(&i) && matches!(op, Op::Hide));
+        let words: String = text.char_indices().filter(|(i, _)| !hidden(*i)).map(|(_, c)| c).collect();
+        (words, styled.marks.iter().filter(|m| matches!(m, Mark::Callout { .. })).count(), styled.ops.iter().filter(|(_, op)| matches!(op, Op::Colour(_))).count())
+    };
+    assert_eq!(shown("NOTE: one\n\nafter"), ("NOTE: one\n\nafter".into(), 1, 2));
+    let (words, boxes, _) = shown("[WARNING]\n.Title\n====\none\n====\n\nafter");
+    assert_eq!((words.as_str(), boxes), ("WARNING\nTitle\n\none\n\n\nafter", 1));
+    // Code in the box keeps its colours.
+    assert!(shown("[TIP]\n====\n[source,rust]\n----\nlet a = 1;\n----\n====").2 > 3);
+}
+
+#[test]
+fn asciidoc_tables_have_a_header_only_when_they_say_so() {
+    let header = |text: &str| {
+        let (settings, folds, palette) = (Settings::default(), BTreeSet::new(), Palette::pick(&Look::Light, false, &[]));
+        let view = View { settings: &settings, palette: &palette, size: 16.0, width: 800.0, cursor: None, folds: &folds, picture: &|_| None, letters: &letters, found: &[] };
+        style(text, &inkline::asciidoc::parse(text), &view).marks.iter().find_map(|m| match m { Mark::Grid { header, .. } => Some(*header), _ => None }).expect("a grid")
+    };
+    assert!(!header("|===\n|a |b\n|c |d\n|==="));
+    assert!(header("|===\n|a |b\n\n|c |d\n|==="));
+    assert!(header("[options=\"header\"]\n|===\n|a |b\n|c |d\n|==="));
+    assert!(header("[%header]\n|===\n|a |b\n|c |d\n|==="));
+    assert!(!header("[%noheader]\n|===\n|a |b\n\n|c |d\n|==="));
+}
+
+#[test]
 fn folded_callouts_take_no_room() {
     let text = "> [!NOTE] T\n> one\n>\n> two\n\nafter\n";
     with(text, text.len(), &Settings::default(), &BTreeSet::from([0]), |styled, view| {
