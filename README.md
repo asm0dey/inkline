@@ -52,6 +52,16 @@ Get the file for your system from the [releases page](https://github.com/asm0dey
 That puts the program in `~/.local/bin` and an entry in your menu. `--uninstall` removes both.
 It runs on 64-bit Intel and AMD systems with glibc 2.30 or newer (Ubuntu 20.04, Debian 11, Fedora 32 and later).
 
+**Arch Linux**: install it from the AUR instead, with a helper such as `yay` or `paru`:
+
+```sh
+yay -S inkline-bin
+```
+
+[`inkline-bin`](https://aur.archlinux.org/packages/inkline-bin) is the released program,
+[`inkline`](https://aur.archlinux.org/packages/inkline) builds the same release on your computer, and
+[`inkline-git`](https://aur.archlinux.org/packages/inkline-git) builds the newest code.
+
 **Windows**: unpack `inkline-windows-x86_64.zip` and start `inkline.exe`. Windows may warn about an
 unknown publisher, because the program isn't signed.
 
