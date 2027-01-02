@@ -3,50 +3,254 @@
 //! dividers; admonitions are left as text. Attribute lines, block attributes and comments are faint,
 //! like Markdown front matter.
 
-use crate::markdown::{Element, Kind, Room, Span};
+use crate::markdown::{Alignment, Element, Kind, Room, Row, Span};
+use asciidoc_parser::{
+    Document, HasSpan, Parser,
+    blocks::{Block, BreakType, FindBlocks, IsBlock, TableBlock, TableCellContent},
+    inlines::{InlineNode, Ref, RefVariant, StyleVariant, Styled},
+};
 
 pub fn parse(text: &str) -> Vec<Element> {
-    let mut out = vec![];
-    // An open delimited block: its first line, its delimiter, and the block attributes above it.
-    let mut block: Option<(Span, &str, String)> = None;
-    let mut attributes = String::new();
-    // Running text since the last blank line or block: bold, links and pictures may cross its line breaks.
-    let mut run: Option<Span> = None;
-    for line in lines(text) {
-        let body = text[line.clone()].trim_end();
-        if block.as_ref().is_some_and(|(_, delimiter, _)| body != *delimiter) { continue }
-        if let Some((first, delimiter, lang)) = block.take() {
-            let span = first.start..line.start + body.len();
-            let kind = closed(text, &first, delimiter, &lang, Some(line.start..span.end), &mut out);
-            out.push(Element { kind, span });
-            continue;
-        }
-        let quiet = body.trim().is_empty() || is_delimiter(body) || is_meta(body);
-        if quiet || is_block(body) || item_at(body).is_some() { flush(text, &mut run, &mut out) }
-        if body.trim().is_empty() { attributes.clear(); continue }
-        if is_delimiter(body) {
-            block = Some((line.clone(), body, std::mem::take(&mut attributes)));
-            continue;
-        }
-        if quiet {
-            if body.starts_with('[') && !body.starts_with("[[") { attributes = body.to_string() }
-            out.push(Element { span: line.start..line.start + body.len(), kind: Kind::Frontmatter });
-            continue;
-        }
-        attributes.clear();
-        let line = line.start..line.start + body.len();
-        if !block_line(text, &line, &mut out) {
-            let words = item(text, &line, &mut out).unwrap_or(line.start);
-            run = Some(run.map_or(words, |r| r.start)..line.end);
-        }
-    }
-    flush(text, &mut run, &mut out);
-    if let Some((first, delimiter, lang)) = block {
-        let kind = closed(text, &first, delimiter, &lang, None, &mut out);
-        out.push(Element { kind, span: first.start..text.len() });
-    }
+    let document = Parser::default().parse(text);
+    let mut reader = Reader { text, starts: lines(text).map(|l| l.start).collect(), document: &document, out: vec![] };
+    if let Some(title) = document.header().title_source() { reader.heading(title) }
+    reader.inlines(document.header().title_inlines().unwrap_or_default());
+    reader.blocks(document.child_blocks());
+    let mut out = reader.out;
+    faint(text, &mut out);
     out.sort_by_key(|e| (e.span.start, std::cmp::Reverse(e.span.end)));
     out
+}
+
+struct Reader<'a> { text: &'a str, starts: Vec<usize>, document: &'a Document, out: Vec<Element> }
+
+impl Reader<'_> {
+    /// Where a line and column of the parser are in the text; None on a line the parser rewrote, such as `include::`.
+    /// Its byte offsets don't count the spaces it drops at the ends of lines.
+    fn at(&self, line: usize, column: usize) -> Option<usize> {
+        let origin = self.document.source_map().origin_at(line, column);
+        let (start, column) = (*self.starts.get(origin.line.checked_sub(1)?)?, origin.col?);
+        Some(self.text[start..].char_indices().nth(column - 1).map_or(self.text.len(), |(i, _)| start + i))
+    }
+
+    fn span(&self, span: asciidoc_parser::Span) -> Option<Span> {
+        let words = span.data();
+        let start = self.at(span.line(), span.col())?;
+        let end = match words.rsplit_once('\n') {
+            None => self.at(span.line(), span.col() + words.chars().count())?,
+            Some((before, last)) => self.at(span.line() + before.matches('\n').count() + 1, last.chars().count() + 1)?,
+        };
+        (start <= end).then_some(start..end)
+    }
+
+    /// The line around `at`, without the spaces at its end.
+    fn line(&self, at: usize) -> Span {
+        let line = crate::markdown::line_at(self.text, at);
+        line.start..line.start + self.text[line].trim_end().len()
+    }
+
+    fn blocks<'s>(&mut self, blocks: impl Iterator<Item = &'s Block<'s>>) {
+        for block in blocks {
+            if let Some(title) = block.title_content() { self.inlines(title.inlines()) }
+            match block {
+                Block::Section(section) => {
+                    self.heading(section.section_title_source());
+                    self.inlines(section.section_title_inlines());
+                }
+                Block::ListItem(item) => if let Some(marker) = self.span(item.list_item_marker().span()) { self.item(marker.start) },
+                Block::RawDelimited(raw) => self.fence(raw.span()),
+                Block::Table(table) => self.table(table),
+                Block::Break(rule) if rule.kind() == BreakType::Thematic => if let Some(span) = self.span(rule.span()) {
+                    // The span starts at the block attributes, if there are any.
+                    let span = self.line(span.end);
+                    self.out.push(Element { span, kind: Kind::Rule });
+                },
+                Block::Media(media) => if let Some(span) = self.span(media.span()) {
+                    let line = self.line(span.end);
+                    self.out.extend(image(self.text, line.start, &line));
+                },
+                _ => self.inlines(block.inlines().unwrap_or_default()),
+            }
+            if !matches!(block, Block::Table(_)) { self.blocks(block.child_blocks()) }
+        }
+    }
+
+    fn heading(&mut self, title: asciidoc_parser::Span) {
+        let Some(title) = self.span(title) else { return };
+        let span = self.line(title.start);
+        let level = self.text[span.clone()].bytes().take_while(|b| b"=#".contains(b)).count() as u8;
+        // The sign may be repeated after the title.
+        let end = title.start + self.text[title.start..span.end].trim_end_matches('=').trim_end().len();
+        if (1..=6).contains(&level) { self.out.push(Element { span, kind: Kind::Heading { level, text: title.start..end } }) }
+    }
+
+    /// A list item: `*`, `**`, `-`, `.`, `..`, maybe with `[ ]` or `[x]`.
+    fn item(&mut self, start: usize) {
+        let span = start..self.line(start).end;
+        let body = &self.text[span.clone()];
+        let Some(sign) = body.bytes().next().filter(|b| b"*-.".contains(b)) else { return };
+        let marker = start..start + body.bytes().take_while(|&b| b == sign).count();
+        let after = marker.end + 1;
+        let task = ["[ ]", "[x]", "[*]"].iter().find(|mark| self.text[marker.end..span.end].trim_start_matches(' ').starts_with(**mark) && self.text[after..].starts_with(**mark))
+            .map(|mark| (after..after + 3, *mark != "[ ]"));
+        self.out.push(Element { span, kind: Kind::Item { marker, ordered: sign == b'.', task } });
+    }
+
+    /// A block between two equal lines, such as `----`, `....`, `++++` or ` ``` `.
+    fn fence(&mut self, block: asciidoc_parser::Span) {
+        let Some((first, closing, attributes)) = self.delimiters(block, |body| is_delimiter(body) || body.starts_with("```")) else { return };
+        let opening = &self.text[first.clone()];
+        let start = (first.end + 1).min(self.text.len());
+        let end = closing.as_ref().map_or(self.text.len(), |c| c.start.saturating_sub(1)).max(start);
+        let language = match opening.strip_prefix("```") {
+            Some(language) => language.trim(),
+            None => attributes.split(',').nth(1).filter(|_| attributes.starts_with("source") || attributes.starts_with(',')).unwrap_or_default().trim(),
+        };
+        let span = first.start..closing.as_ref().map_or(self.text.len(), |c| c.end);
+        self.out.push(Element { span, kind: Kind::Fence { language: language.to_string(), code: start..end, closing } });
+    }
+
+    /// The first and last lines of a delimited block, and what its `[attributes]` say. No last line when it isn't closed.
+    fn delimiters(&self, block: asciidoc_parser::Span, opens: fn(&str) -> bool) -> Option<(Span, Option<Span>, &str)> {
+        let block = self.span(block)?;
+        let (mut at, mut attributes) = (block.start, "");
+        let first = loop {
+            let line = self.line(at);
+            let body = &self.text[line.clone()];
+            if opens(body) { break line }
+            if let Some(inner) = body.strip_prefix('[').and_then(|b| b.strip_suffix(']')) { attributes = inner }
+            at = crate::markdown::line_at(self.text, at).end + 1;
+            if at > block.end { return None }
+        };
+        let opening = &self.text[first.clone()];
+        let wanted = if opening.starts_with("```") { "```" } else { opening };
+        let last = self.line(block.end);
+        let closed = last.start > first.start && self.text[last.clone()] == *wanted;
+        Some((first, closed.then_some(last), attributes))
+    }
+
+    fn table(&mut self, table: &TableBlock) {
+        let Some((divider, closing, _)) = self.delimiters(table.span(), |body| body.len() >= 4 && body[1..].bytes().all(|b| b == b'=') && b"|,:!".contains(&body.as_bytes()[0])) else { return };
+        let mut rows = vec![];
+        for row in table.header_row().into_iter().chain(table.body_rows()).chain(table.footer_row()) {
+            // shortcut: cells that hold whole blocks (`a|`) show their text with its signs, and joined cells take one column, until someone needs them.
+            let cells: Vec<Span> = row.cells().iter().filter_map(|cell| match cell.content() {
+                TableCellContent::Simple(content) => { self.inlines(content.inlines()); self.span(content.original()) }
+                _ => self.span(cell.span()),
+            }).collect();
+            if let (Some(first), Some(last)) = (cells.first(), cells.last()) { rows.push(Row { span: first.start..last.end.max(first.start), cells }) }
+        }
+        // shortcut: the first row always looks like a header, as Markdown tables have one; tables without a header show it bold too.
+        let span = divider.start..closing.map_or(self.text.len(), |c| c.end);
+        self.out.push(Element { span, kind: Kind::Table { align: vec![Alignment::None; table.columns().len().max(1)], divider, rows, asciidoc: true } });
+    }
+
+    fn inlines(&mut self, nodes: &[InlineNode]) {
+        for node in nodes {
+            let Some(span) = self.span(node.span()) else { continue };
+            match node {
+                InlineNode::Styled(styled) => {
+                    self.styled(styled, span);
+                    self.inlines(&styled.children);
+                }
+                InlineNode::Ref(link) if link.variant == RefVariant::Link => {
+                    self.link(link, span);
+                    self.inlines(&link.children);
+                }
+                InlineNode::Image(_) => self.out.extend(image(self.text, span.start, &span)),
+                InlineNode::Raw { .. } => self.passthrough(span),
+                _ => {}
+            }
+        }
+    }
+
+    fn styled(&mut self, styled: &Styled, span: Span) {
+        let text = self.text;
+        let words = &text[span.clone()];
+        let sign = match styled.variant {
+            StyleVariant::Strong => "*",
+            StyleVariant::Emphasis => "_",
+            StyleVariant::Code => "`",
+            // `"`curly`"` quotes: the backticks hide and the quotes stay.
+            StyleVariant::DoubleQuote | StyleVariant::SingleQuote => {
+                if words.len() < 4 || !words[1..].starts_with('`') || !words[..words.len() - 1].ends_with('`') { return }
+                let inner = span.start + 2..span.end - 2;
+                return self.out.push(Element { span: span.start + 1..span.end - 1, kind: Kind::Html { text: inner, side: 0.0 } });
+            }
+            _ => return,
+        };
+        // `[.role]*words*` keeps its role in front.
+        let role = if words.starts_with('[') { words.find(']').map_or(0, |i| i + 1) } else { 0 };
+        let marks = if words[role..].starts_with(&sign.repeat(2)) && words.ends_with(&sign.repeat(2)) && words.len() > role + 4 { 2 } else { 1 };
+        // The parser gives a whole table cell or paragraph when it can't tell where a part of it is.
+        if words.len() < role + 2 * marks || !words[role..].starts_with(sign) || !words.ends_with(sign) { return }
+        let inner = span.start + role + marks..span.end - marks;
+        let kind = match styled.variant {
+            StyleVariant::Strong => Kind::Bold { text: inner },
+            StyleVariant::Emphasis => Kind::Italic { text: inner },
+            _ => Kind::Code { text: inner.clone(), code: inner },
+        };
+        self.out.push(Element { span, kind });
+    }
+
+    /// `https://site[words]`, `link:page.adoc[words]`, `mailto:a@b[words]`, `<https://site>` and bare web addresses.
+    fn link(&mut self, link: &Ref, span: Span) {
+        let words = &self.text[span.clone()];
+        if words.starts_with("<http") && words.ends_with('>') {
+            let url = span.start + 1..span.end - 1;
+            return self.out.push(Element { span, kind: Kind::Link { text: url.clone(), url: self.text[url].to_string(), note: false } });
+        }
+        if !["http://", "https://", "link:", "mailto:"].iter().any(|start| words.starts_with(start)) { return }
+        let skip = if words.starts_with("link:") { 5 } else { 0 };
+        let open = words.find('[').filter(|_| words.ends_with(']'));
+        let url = span.start + skip..open.map_or(span.end, |i| span.start + i);
+        let label = match open {
+            Some(open) if open + 2 < words.len() => {
+                let inside = span.start + open + 1..span.end - 1;
+                // Words may be followed by attributes, as in `[words,window=_blank]`.
+                let end = match &link.children[..] {
+                    [InlineNode::Text { value, .. }] if !value.is_empty() && self.text[inside.clone()].starts_with(&**value) => inside.start + value.len(),
+                    _ => inside.end,
+                };
+                inside.start..end
+            }
+            _ => url.clone(),
+        };
+        self.out.push(Element { span, kind: Kind::Link { text: label, url: self.text[url].to_string(), note: false } });
+    }
+
+    /// `++<b>++` shows its words as they are; the `++` hide.
+    fn passthrough(&mut self, span: Span) {
+        let words = &self.text[span.clone()];
+        let marks = words.bytes().take_while(|&b| b == b'+').count().min(3);
+        if marks == 0 || words.len() <= 2 * marks || !words.ends_with(&"+".repeat(marks)) { return }
+        self.out.push(Element { kind: Kind::Html { text: span.start + marks..span.end - marks, side: 0.0 }, span });
+    }
+}
+
+/// Attribute lines, block attributes and comments, which the parser doesn't report; not the ones inside code or tables.
+fn faint(text: &str, out: &mut Vec<Element>) {
+    let mut solid: Vec<Span> = out.iter().filter(|e| matches!(e.kind, Kind::Fence { .. } | Kind::Table { .. })).map(|e| e.span.clone()).collect();
+    solid.sort_by_key(|s| s.start);
+    let mut solid = solid.into_iter().peekable();
+    // An open `////` block: where it starts and its delimiter.
+    let mut comment: Option<(usize, &str)> = None;
+    for line in lines(text) {
+        let body = text[line.clone()].trim_end();
+        let span = line.start..line.start + body.len();
+        if let Some((start, delimiter)) = comment {
+            if body == delimiter {
+                out.push(Element { span: start..span.end, kind: Kind::Frontmatter });
+                comment = None;
+            }
+            continue;
+        }
+        while solid.next_if(|s| s.end < line.start).is_some() {}
+        if solid.peek().is_some_and(|s| s.start <= line.start) { continue }
+        if body.len() >= 4 && body.bytes().all(|b| b == b'/') { comment = Some((line.start, body)) }
+        else if is_meta(body) { out.push(Element { span, kind: Kind::Frontmatter }) }
+    }
+    if let Some((start, _)) = comment { out.push(Element { span: start..text.len(), kind: Kind::Frontmatter }) }
 }
 
 /// Every line with its position, without its line break.
@@ -59,9 +263,9 @@ fn lines(text: &str) -> impl Iterator<Item = Span> + '_ {
     })
 }
 
-/// `----` listing, `....` literal, `++++` passthrough and `////` comment blocks, and `|===` tables.
+/// `----` listing, `....` literal and `++++` passthrough blocks.
 fn is_delimiter(body: &str) -> bool {
-    body.len() >= 4 && [b'-', b'.', b'+', b'/'].iter().any(|&c| body.bytes().all(|b| b == c)) || body == "|==="
+    body.len() >= 4 && [b'-', b'.', b'+'].iter().any(|&c| body.bytes().all(|b| b == c))
 }
 
 /// `:name: value`, `[source,rust]` and `// a comment`.
@@ -71,52 +275,10 @@ fn is_meta(body: &str) -> bool {
     attribute || block || body.starts_with("//")
 }
 
-/// A delimited block from its first line to `closing`, or to the end of the text when it isn't closed.
-fn closed(text: &str, first: &Span, delimiter: &str, attributes: &str, closing: Option<Span>, out: &mut Vec<Element>) -> Kind {
-    if delimiter.starts_with('/') { return Kind::Frontmatter }
-    let start = (first.end + 1).min(text.len());
-    let end = closing.as_ref().map_or(text.len(), |c| c.start.saturating_sub(1)).max(start);
-    if delimiter.starts_with('|') { return table(text, first, start..end, attributes, out) }
-    let language = attributes.strip_prefix("[source").and_then(|rest| rest.strip_suffix(']'))
-        .map(|rest| rest.split(',').nth(1).unwrap_or_default().trim()).unwrap_or_default();
-    Kind::Fence { language: language.to_string(), code: start..end, closing }
-}
-
-/// A `|===` table: each `|` starts a cell, and rows hold as many cells as the table has columns.
-fn table(text: &str, first: &Span, body: Span, attributes: &str, out: &mut Vec<Element>) -> Kind {
-    let bytes = text.as_bytes();
-    let pipes: Vec<usize> = body.clone().filter(|&i| bytes[i] == b'|' && (i == 0 || bytes[i - 1] != b'\\')).collect();
-    // shortcut: cell specifiers such as `2+|` or `a|` stay in the cell before them, until someone writes such tables.
-    let cells: Vec<Span> = pipes.iter().enumerate().map(|(n, &pipe)| {
-        let cell = pipe + 1..pipes.get(n + 1).copied().unwrap_or(body.end);
-        let words = &text[cell.clone()];
-        let start = cell.start + words.len() - words.trim_start().len();
-        start..start + words.trim().len()
-    }).collect();
-    for cell in &cells { inline(text, cell.clone(), out) }
-    let first_row = lines(&text[body.clone()]).find(|l| !text[body.start + l.start..body.start + l.end].trim().is_empty());
-    let on_first = first_row.map_or(1, |l| pipes.iter().filter(|&&p| p >= body.start + l.start && p < body.start + l.end).count());
-    let columns = columns(attributes).unwrap_or(on_first).max(1);
-    // shortcut: the first row always looks like a header, as Markdown tables have one; tables without a header show it bold too.
-    let rows = cells.chunks(columns).map(|row| crate::markdown::Row { span: row[0].start..row[row.len() - 1].end, cells: row.to_vec() }).collect();
-    Kind::Table { align: vec![crate::markdown::Alignment::None; columns], divider: first.clone(), rows, asciidoc: true }
-}
-
-/// The number of columns `cols="1,2"` or `cols="3*"` asks for.
-fn columns(attributes: &str) -> Option<usize> {
-    let value = attributes.split("cols=").nth(1)?.trim_start_matches('"');
-    let value = &value[..value.find(['"', ']']).unwrap_or(value.len())];
-    match value.split_once('*') {
-        Some((count, _)) => count.trim().parse().ok(),
-        None => Some(value.split(',').count()),
-    }
-}
-
 /// A cell's letters without AsciiDoc symbols, each with how it looks, and its pictures' addresses and descriptions.
 pub fn plain(cell: &str) -> (Vec<(char, u8)>, Vec<(String, String)>) {
     use crate::style::{BOLD, CODE, LINK};
-    let mut elements = vec![];
-    inline(cell, 0..cell.len(), &mut elements);
+    let elements = parse(cell);
     let (mut hidden, mut looks, mut pictures) = (vec![], vec![], vec![]);
     for element in &elements {
         let shown = match &element.kind {
@@ -140,135 +302,6 @@ pub fn plain(cell: &str) -> (Vec<(char, u8)>, Vec<(String, String)>) {
     (out, pictures)
 }
 
-fn flush(text: &str, run: &mut Option<Span>, out: &mut Vec<Element>) {
-    if let Some(span) = run.take() { inline(text, span, out) }
-}
-
-fn is_rule(body: &str) -> bool { matches!(body, "'''" | "---" | "***") }
-
-/// How many `=` open a heading on this line.
-fn heading_marks(body: &str) -> Option<usize> {
-    let marks = body.bytes().take_while(|&b| b == b'=').count();
-    ((1..=6).contains(&marks) && body[marks..].starts_with(' ') && !body[marks..].trim().is_empty()).then_some(marks)
-}
-
-fn is_block(body: &str) -> bool { is_rule(body) || heading_marks(body).is_some() }
-
-/// A divider or a heading; false for anything else.
-fn block_line(text: &str, line: &Span, out: &mut Vec<Element>) -> bool {
-    let body = &text[line.clone()];
-    if is_rule(body) {
-        out.push(Element { span: line.clone(), kind: Kind::Rule });
-        return true;
-    }
-    let Some(marks) = heading_marks(body) else { return false };
-    let title = body[marks..].trim().trim_end_matches('=').trim_end();
-    let start = line.start + body.find(title).unwrap_or(marks + 1);
-    let title = start..start + title.len();
-    inline(text, title.clone(), out);
-    out.push(Element { span: line.clone(), kind: Kind::Heading { level: marks as u8, text: title } });
-    true
-}
-
-/// A list item's sign and how many times it repeats, after the indent.
-fn item_at(body: &str) -> Option<(u8, usize)> {
-    let rest = body.trim_start();
-    let sign = rest.bytes().next().filter(|b| b"*-.".contains(b))?;
-    let count = rest.bytes().take_while(|&b| b == sign).count();
-    (count <= 5 && !(sign == b'-' && count > 1) && rest[count..].starts_with(' ') && !rest[count..].trim().is_empty()).then_some((sign, count))
-}
-
-/// A list item at the start of `line`: `*`, `**`, `-`, `.`, `..`, maybe with `[ ]` or `[x]`. Gives where its words start.
-fn item(text: &str, line: &Span, out: &mut Vec<Element>) -> Option<usize> {
-    let body = &text[line.clone()];
-    let (sign, count) = item_at(body)?;
-    let indent = body.len() - body.trim_start().len();
-    let marker = line.start + indent..line.start + indent + count;
-    let after = marker.end + 1;
-    let task = ["[ ]", "[x]", "[*]"].iter().find(|box_| text[after..line.end].starts_with(*box_)).map(|box_| (after..after + 3, *box_ != "[ ]"));
-    let words = task.as_ref().map_or(after, |(mark, _)| (mark.end + 1).min(line.end));
-    out.push(Element { span: marker.start..line.end, kind: Kind::Item { marker, ordered: sign == b'.', task } });
-    Some(words)
-}
-
-/// Bold, italic, code, links, pictures and passthroughs inside `span`.
-fn inline(text: &str, span: Span, out: &mut Vec<Element>) {
-    let mut at = span.start;
-    while at < span.end {
-        let rest = &text[at..span.end];
-        let c = rest.chars().next().expect("not at the end");
-        let found = quotes(text, at, &span, out).or_else(|| passthrough(text, at, &span)).or_else(|| code(text, at, &span, out))
-            .or_else(|| image(text, at, &span)).or_else(|| link(text, at, &span, out)).or_else(|| emphasis(text, at, &span, out));
-        if let Some((element, end)) = found {
-            out.push(element);
-            at = end;
-        } else {
-            at += c.len_utf8();
-        }
-    }
-}
-
-fn word(c: Option<char>) -> bool { c.is_some_and(|c| c.is_alphanumeric() || c == '_') }
-fn before(text: &str, at: usize) -> Option<char> { text[..at].chars().next_back() }
-fn after(text: &str, at: usize) -> Option<char> { text[at..].chars().next() }
-
-/// Where a pair of `mark` around `at` closes inside `span`: doubled marks close anywhere, single ones only
-/// at the end of a word, and only when they open at the start of one.
-fn pair(text: &str, at: usize, span: &Span, mark: char) -> Option<(usize, Span)> {
-    let double: String = [mark, mark].iter().collect();
-    if text[at..span.end].starts_with(&double) {
-        let inner = at + 2;
-        let close = text[inner..span.end].find(&double)? + inner;
-        return (close > inner).then_some((close + 2, inner..close));
-    }
-    if word(before(text, at)) || after(text, at + 1).is_none_or(char::is_whitespace) { return None }
-    let inner = at + 1;
-    let mut from = inner;
-    loop {
-        let close = text[from..span.end].find(mark)? + from;
-        let ends_word = !before(text, close).is_some_and(char::is_whitespace) && !word(after(text, close + 1).filter(|_| close + 1 < span.end));
-        if close > inner && ends_word { return Some((close + 1, inner..close)) }
-        from = close + 1;
-    }
-}
-
-/// Only the passthroughs inside `span`, such as in code.
-fn passthroughs(text: &str, span: &Span, out: &mut Vec<Element>) {
-    let mut at = span.start;
-    while at < span.end {
-        match passthrough(text, at, span) {
-            Some((element, end)) => { out.push(element); at = end }
-            None => at += text[at..].chars().next().map_or(1, char::len_utf8),
-        }
-    }
-}
-
-/// `++<b>++` shows its words as they are; the `++` hide.
-fn passthrough(text: &str, at: usize, span: &Span) -> Option<(Element, usize)> {
-    if !text[at..span.end].starts_with("++") { return None }
-    let inner = at + 2;
-    let close = text[inner..span.end].find("++")? + inner;
-    (close > inner).then(|| (Element { span: at..close + 2, kind: Kind::Html { text: inner..close, side: 0.0 } }, close + 2))
-}
-
-/// `"`curly`"` and `'`curly`'` quotes: the backticks hide and the quotes stay.
-fn quotes(text: &str, at: usize, span: &Span, out: &mut Vec<Element>) -> Option<(Element, usize)> {
-    let quote = after(text, at).filter(|c| matches!(c, '"' | '\''))?;
-    if !text[at + 1..span.end].starts_with('`') { return None }
-    let closing = format!("`{quote}");
-    let inner = at + 2;
-    let close = text[inner..span.end].find(&closing)? + inner;
-    inline(text, inner..close, out);
-    Some((Element { span: at + 1..close + 1, kind: Kind::Html { text: inner..close, side: 0.0 } }, close + 2))
-}
-
-fn code(text: &str, at: usize, span: &Span, out: &mut Vec<Element>) -> Option<(Element, usize)> {
-    if !text[at..].starts_with('`') { return None }
-    let (end, inner) = pair(text, at, span, '`')?;
-    passthroughs(text, &inner, out);
-    Some((Element { span: at..end, kind: Kind::Code { text: inner.clone(), code: inner } }, end))
-}
-
 /// Where the `]` that closes the `[` at `open` is, counting the pairs inside it.
 fn closing_bracket(text: &str, open: usize, end: usize) -> Option<usize> {
     let mut depth = 0;
@@ -284,8 +317,8 @@ fn closing_bracket(text: &str, open: usize, end: usize) -> Option<usize> {
 }
 
 /// `image:badge.svg[CI]` in a sentence, or `image::photo.png[A photo]` on a line of its own.
-fn image(text: &str, at: usize, span: &Span) -> Option<(Element, usize)> {
-    if word(before(text, at)) || !text[at..span.end].starts_with("image:") { return None }
+fn image(text: &str, at: usize, span: &Span) -> Option<Element> {
+    if !text[at..span.end].starts_with("image:") { return None }
     let block = text[at..span.end].starts_with("image::");
     let target = at + if block { 7 } else { 6 };
     let open = target + text[target..span.end].find(|c: char| c.is_whitespace() || c == '[')?;
@@ -293,37 +326,7 @@ fn image(text: &str, at: usize, span: &Span) -> Option<(Element, usize)> {
     let close = closing_bracket(text, open, span.end)?;
     let alt = text[open + 1..close].split(',').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
     let room = if block { Room::Natural } else { Room::Small };
-    Some((Element { span: at..close + 1, kind: Kind::Image { url: text[target..open].to_string(), alt, room } }, close + 1))
-}
-
-fn emphasis(text: &str, at: usize, span: &Span, out: &mut Vec<Element>) -> Option<(Element, usize)> {
-    let mark = after(text, at).filter(|c| matches!(c, '*' | '_'))?;
-    let (end, inner) = pair(text, at, span, mark)?;
-    inline(text, inner.clone(), out);
-    let kind = if mark == '*' { Kind::Bold { text: inner } } else { Kind::Italic { text: inner } };
-    Some((Element { span: at..end, kind }, end))
-}
-
-/// `https://site[words]`, `link:page.adoc[words]`, `mailto:a@b[words]` and bare web addresses.
-fn link(text: &str, at: usize, span: &Span, out: &mut Vec<Element>) -> Option<(Element, usize)> {
-    if word(before(text, at)) { return None }
-    let rest = &text[at..span.end];
-    let skip = if rest.starts_with("link:") { 5 } else if ["https://", "http://", "mailto:"].iter().any(|p| rest.starts_with(p)) { 0 } else { return None };
-    let url_len = rest[skip..].find(|c: char| c.is_whitespace() || c == '[').unwrap_or(rest.len() - skip);
-    let url = at + skip..at + skip + url_len;
-    if url.is_empty() { return None }
-    let bracket = url.end;
-    let closing = text[bracket..span.end].starts_with('[').then(|| closing_bracket(text, bracket, span.end)).flatten().map(|c| c - bracket);
-    let Some(close) = closing else {
-        if skip > 0 { return None }
-        // A bare address ends before the punctuation that ends its sentence.
-        let bare = url.start..url.end - text[url.clone()].len() + text[url.clone()].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']).len();
-        return Some((Element { span: bare.clone(), kind: Kind::Link { text: bare.clone(), url: text[bare.clone()].to_string(), note: false } }, bare.end));
-    };
-    let end = bracket + close + 1;
-    let label = if close > 1 { bracket + 1..bracket + close } else { url.clone() };
-    if close > 1 { inline(text, label.clone(), out) }
-    Some((Element { span: at..end, kind: Kind::Link { text: label, url: text[url].to_string(), note: false } }, end))
+    Some(Element { span: at..close + 1, kind: Kind::Image { url: text[target..open].to_string(), alt, room } })
 }
 
 #[cfg(test)]
@@ -392,7 +395,6 @@ mod tests {
         assert_eq!(letters.iter().map(|l| l.0).collect::<String>(), "one x and B");
         assert_eq!((letters[0].1, letters[4].1, letters[10].1), (crate::style::BOLD, crate::style::CODE, crate::style::LINK));
         assert_eq!(pictures, [("a.png".to_string(), "An A".to_string())]);
-        assert_eq!(super::columns("[cols=\"3*\"]"), Some(3));
     }
 
     #[test]
@@ -408,5 +410,31 @@ mod tests {
         let text = ":toc:\n// note\n[source,rust]\n----\nlet a = *b*;\n----\n'''\n....\nopen";
         assert_eq!(names(text), ["meta", "meta", "meta", "fence rust \"let a = *b*;\" true", "rule", "fence  \"open\" false"]);
         assert_eq!(names("////\nhidden *x*\n////\nafter"), ["meta"]);
+    }
+
+    #[test]
+    fn positions_survive_what_the_parser_rewrites() {
+        // Spaces at line ends, comments in a paragraph, attribute values, includes and a block title.
+        assert_eq!(kinds("one  \ntwo *b*   \n// note\n{x} `c`").iter().map(|k| k.1.as_str()).collect::<Vec<_>>(), ["*b*", "// note", "`c`"]);
+        assert_eq!(names(":b: *strong*\n\nhi {b} then *bold*"), ["meta", "bold bold"]);
+        assert_eq!(names("include::missing.adoc[]\n\nafter *bold*"), ["bold bold"]);
+        assert_eq!(names(".A *title*\n----\ncode\n----"), ["bold title", "fence  \"code\" true"]);
+        // The parser can't tell where the bold words are beside an escaped pipe, so they stay plain.
+        assert_eq!(names("|===\n|a \\| *b* |`c`\n|==="), ["table 1", "code c"]);
+    }
+
+    #[test]
+    fn signs_the_parser_knows() {
+        assert_eq!(names("<https://a.b> \\*no* https://c.d[w,window=_blank]"), ["link https://a.b https://a.b", "link w https://c.d"]);
+        assert_eq!(names("[source,rust]\n.T\n----\nx\n----\n\n```sh\ny\n```"), ["meta", "fence rust \"x\" true", "fence sh \"y\" true"]);
+    }
+
+    #[test]
+    fn half_typed_text() {
+        assert_eq!(names("a *b and\n\nnext *c*"), ["bold c"]);
+        assert_eq!(names("https://a:b[x] *c*"), ["link x https://a:b", "bold c"]);
+        assert_eq!(names("text *a*\n\n----\n*code*"), ["bold a", "fence  \"*code*\" false"]);
+        assert_eq!(names("----\n:not: meta\n// code\n----\n////\nopen"), ["fence  \":not: meta\\n// code\" true", "meta"]);
+        for text in ["", "\n", "=", "= ", "* ", "|===", "----", "////", "[", "[]", "``", "**", "****", "++", "++++", "https://", "image:[", "\"``\"", "żółć *ą"] { parse(text); }
     }
 }
