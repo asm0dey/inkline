@@ -212,7 +212,7 @@ fn pad(text: &str, width: usize, align: Alignment) -> String {
 pub fn table_edits(text: &str, elements: &[Element]) -> Vec<Edit> {
     let mut edits = vec![];
     for element in elements {
-        let Kind::Table { align, divider, rows } = &element.kind else { continue };
+        let Kind::Table { align, divider, rows, .. } = &element.kind else { continue };
         let content: Vec<(Span, Vec<String>)> = rows.iter().map(|r| (r.span.clone(), cells(text, &r.span))).collect();
         let widths: Vec<usize> = (0..align.len())
             .map(|i| content.iter().filter_map(|(_, c)| c.get(i)).map(|c| c.chars().count()).max().unwrap_or(0).max(3)).collect();
