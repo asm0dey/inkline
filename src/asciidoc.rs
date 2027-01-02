@@ -1,18 +1,17 @@
 //! Finds the AsciiDoc elements of a document, as the kinds the page already draws for Markdown.
-//! Covers headings, bold, italic, code, links, pictures, passthroughs, lists, code blocks, tables and
-//! dividers; admonitions are left as text. Attribute lines, block attributes and comments are faint,
-//! like Markdown front matter.
+//! Covers headings, bold, italic, code, links, pictures, passthroughs, lists, code blocks, tables,
+//! dividers and admonitions. Attribute lines, block attributes and comments are faint, like Markdown front matter.
 
-use crate::markdown::{Alignment, Element, Kind, Room, Row, Span};
+use crate::markdown::{Alignment, Callout, CalloutKind, Element, Kind, Room, Row, Span};
 use asciidoc_parser::{
     Document, HasSpan, Parser,
-    blocks::{Block, BreakType, FindBlocks, IsBlock, TableBlock, TableCellContent},
+    blocks::{AdmonitionBlock, AdmonitionVariant, Block, BreakType, FindBlocks, IsBlock, TableBlock, TableCellContent},
     inlines::{InlineNode, Ref, RefVariant, StyleVariant, Styled},
 };
 
 pub fn parse(text: &str) -> Vec<Element> {
     let document = Parser::default().parse(text);
-    let mut reader = Reader { text, starts: lines(text).map(|l| l.start).collect(), document: &document, out: vec![] };
+    let mut reader = Reader { text, starts: lines(text).map(|l| l.start).collect(), document: &document, depth: 0, out: vec![] };
     if let Some(title) = document.header().title_source() { reader.heading(title) }
     reader.inlines(document.header().title_inlines().unwrap_or_default());
     reader.blocks(document.child_blocks());
@@ -22,7 +21,7 @@ pub fn parse(text: &str) -> Vec<Element> {
     out
 }
 
-struct Reader<'a> { text: &'a str, starts: Vec<usize>, document: &'a Document, out: Vec<Element> }
+struct Reader<'a> { text: &'a str, starts: Vec<usize>, document: &'a Document, depth: usize, out: Vec<Element> }
 
 impl Reader<'_> {
     /// Where a line and column of the parser are in the text; None on a line the parser rewrote, such as `include::`.
@@ -69,6 +68,14 @@ impl Reader<'_> {
                     let line = self.line(span.end);
                     self.out.extend(image(self.text, line.start, &line));
                 },
+                Block::Admonition(note) => {
+                    self.inlines(block.inlines().unwrap_or_default());
+                    self.admonition(note);
+                    self.depth += 1;
+                    self.blocks(block.child_blocks());
+                    self.depth -= 1;
+                    continue;
+                }
                 _ => self.inlines(block.inlines().unwrap_or_default()),
             }
             if !matches!(block, Block::Table(_)) { self.blocks(block.child_blocks()) }
@@ -100,7 +107,8 @@ impl Reader<'_> {
     fn fence(&mut self, block: asciidoc_parser::Span) {
         let Some((first, closing, attributes)) = self.delimiters(block, |body| is_delimiter(body) || body.starts_with("```")) else { return };
         let opening = &self.text[first.clone()];
-        let start = (first.end + 1).min(self.text.len());
+        // Not `first.end`, which leaves out the spaces at the end of the line.
+        let start = (crate::markdown::line_at(self.text, first.start).end + 1).min(self.text.len());
         let end = closing.as_ref().map_or(self.text.len(), |c| c.start.saturating_sub(1)).max(start);
         let language = match opening.strip_prefix("```") {
             Some(language) => language.trim(),
@@ -127,6 +135,32 @@ impl Reader<'_> {
         let last = self.line(block.end);
         let closed = last.start > first.start && self.text[last.clone()] == *wanted;
         Some((first, closed.then_some(last), attributes))
+    }
+
+    /// `NOTE: words`, or `[NOTE]` above a paragraph or a block between `====` lines: drawn like a Markdown callout.
+    fn admonition(&mut self, note: &AdmonitionBlock) {
+        let Some(span) = self.span(note.span()) else { return };
+        let (kind, name) = match note.variant() {
+            AdmonitionVariant::Note => (CalloutKind::Note, "NOTE"),
+            AdmonitionVariant::Tip => (CalloutKind::Tip, "TIP"),
+            AdmonitionVariant::Important => (CalloutKind::Important, "IMPORTANT"),
+            AdmonitionVariant::Warning => (CalloutKind::Warning, "WARNING"),
+            AdmonitionVariant::Caution => (CalloutKind::Caution, "CAUTION"),
+        };
+        // Other attributes or a title may stand above the line that names the note.
+        let named = crate::markdown::lines_in(self.text, &span).into_iter().map(|line| self.line(line.start))
+            .find(|line| self.text[line.clone()].trim_start_matches('[').starts_with(name));
+        let Some(line) = named else { return };
+        let mark = if self.text[line.clone()].starts_with('[') { line } else { line.start..line.start + name.len() };
+        // The title's dot and the lines around a block hide, as the box shows them.
+        if let Some(title) = note.title_source().and_then(|title| self.span(title)).filter(|title| title.start > mark.end) {
+            self.out.push(Element { span: title.start - 1..title.end, kind: Kind::Html { text: title, side: 0.0 } });
+        }
+        if let Some((first, last, _)) = self.delimiters(note.span(), |body| body == "--" || body.len() >= 4 && body.bytes().all(|b| b == b'=')) {
+            self.out.extend([Some(first), last].into_iter().flatten().map(|line| Element { kind: Kind::Html { text: line.end..line.end, side: 0.0 }, span: line }));
+        }
+        let callout = Callout { kind, collapsed: false, title: mark.end..mark.end, mark };
+        self.out.push(Element { span: callout.mark.start..span.end, kind: Kind::Quote { callout: Some(callout), depth: self.depth + 1 } });
     }
 
     fn table(&mut self, table: &TableBlock) {
@@ -232,6 +266,8 @@ impl Reader<'_> {
 fn faint(text: &str, out: &mut Vec<Element>) {
     let mut solid: Vec<Span> = out.iter().filter(|e| matches!(e.kind, Kind::Fence { .. } | Kind::Table { .. })).map(|e| e.span.clone()).collect();
     solid.sort_by_key(|s| s.start);
+    // The line that names a note is its heading.
+    let notes: Vec<usize> = out.iter().filter(|e| matches!(e.kind, Kind::Quote { .. })).map(|e| e.span.start).collect();
     let mut solid = solid.into_iter().peekable();
     // An open `////` block: where it starts and its delimiter.
     let mut comment: Option<(usize, &str)> = None;
@@ -248,7 +284,7 @@ fn faint(text: &str, out: &mut Vec<Element>) {
         while solid.next_if(|s| s.end < line.start).is_some() {}
         if solid.peek().is_some_and(|s| s.start <= line.start) { continue }
         if body.len() >= 4 && body.bytes().all(|b| b == b'/') { comment = Some((line.start, body)) }
-        else if is_meta(body) { out.push(Element { span, kind: Kind::Frontmatter }) }
+        else if is_meta(body) && !notes.contains(&line.start) { out.push(Element { span, kind: Kind::Frontmatter }) }
     }
     if let Some((start, _)) = comment { out.push(Element { span: start..text.len(), kind: Kind::Frontmatter }) }
 }
@@ -430,11 +466,27 @@ mod tests {
     }
 
     #[test]
+    fn admonitions() {
+        let quotes = |text: &str| parse(text).into_iter().filter_map(|e| match e.kind {
+            Kind::Quote { callout: Some(c), depth } => Some((c.kind, text[c.mark].to_string(), text[e.span].to_string(), depth)), _ => None,
+        }).collect::<Vec<_>>();
+        use crate::markdown::CalloutKind::*;
+        assert_eq!(quotes("NOTE: one *b*\ntwo\n\n[TIP]\nthree"), [(Note, "NOTE".into(), "NOTE: one *b*\ntwo".into(), 1), (Tip, "[TIP]".into(), "[TIP]\nthree".into(), 1)]);
+        let block = "[WARNING]\n.Title\n====\none\n\n[CAUTION#x]\n=====\ntwo\n=====\n====";
+        assert_eq!(quotes(block), [(Warning, "[WARNING]".into(), block.into(), 1), (Caution, "[CAUTION#x]".into(), "[CAUTION#x]\n=====\ntwo\n=====".into(), 2)]);
+        // A half-typed block runs to the end, and the words of a note keep their looks.
+        assert_eq!(quotes("[IMPORTANT]\n====\nopen")[0].0, Important);
+        assert!(names("NOTE: one *b*").contains(&"bold b".to_string()));
+        assert!(quotes("NOTE:no\n\nnote: no\n\n----\nTIP: code\n----").is_empty());
+    }
+
+    #[test]
     fn half_typed_text() {
         assert_eq!(names("a *b and\n\nnext *c*"), ["bold c"]);
         assert_eq!(names("https://a:b[x] *c*"), ["link x https://a:b", "bold c"]);
         assert_eq!(names("text *a*\n\n----\n*code*"), ["bold a", "fence  \"*code*\" false"]);
         assert_eq!(names("----\n:not: meta\n// code\n----\n////\nopen"), ["fence  \":not: meta\\n// code\" true", "meta"]);
+        assert_eq!(names("```\u{a0}\nx"), ["fence  \"x\" false"]);
         for text in ["", "\n", "=", "= ", "* ", "|===", "----", "////", "[", "[]", "``", "**", "****", "++", "++++", "https://", "image:[", "\"``\"", "żółć *ą"] { parse(text); }
     }
 }

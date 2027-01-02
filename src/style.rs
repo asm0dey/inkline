@@ -474,7 +474,8 @@ impl Styler<'_> {
         let (text, view, s, p) = (self.text, self.view, self.view.settings, self.view.palette);
         let span = &element.span;
         if !s.quotes { return }
-        self.quote_end = self.quote_end.max(span.end);
+        // AsciiDoc notes have no quote marks.
+        if text[span.start..].starts_with('>') { self.quote_end = self.quote_end.max(span.end) }
         let callout = callout.as_ref().filter(|_| s.callouts);
         let colour = callout.map_or(p.bar, |c| p.callout(c.kind));
         let indent = view.size * 1.2 * depth as f32;
@@ -505,8 +506,9 @@ impl Styler<'_> {
         let first = line_at(text, span.start);
         if visibility(text, view.cursor, &(span.start..span.start), None) == Seen::Rendered {
             if callout.title.is_empty() {
-                // `[!NOTE]` without a title of its own: the typed name becomes the title.
-                let name = callout.mark.start + 2..callout.mark.start + 2 + callout_name(callout.kind).len();
+                // `[!NOTE]` without a title of its own, or AsciiDoc's `[NOTE]` and `NOTE:`: the typed name becomes the title.
+                let start = callout.mark.start + text[callout.mark.clone()].find(char::is_alphabetic).unwrap_or(0);
+                let name = start..start + callout_name(callout.kind).len();
                 self.out.ops.extend([(callout.mark.start..name.start, Op::Hide), (name.end..callout.mark.end, Op::Hide), (name.clone(), Op::Bold), (name, Op::Colour(colour))]);
             } else { self.out.ops.push((callout.mark.clone(), Op::Hide)) }
             self.quoted.insert(first.start, indent + view.size * 1.5);
